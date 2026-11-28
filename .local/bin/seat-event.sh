@@ -123,7 +123,7 @@ selftest() {
   [ "$(last_line)" = "selftest 9:07 PM: see rb 6:1x AM: in the middle" ]; chk "a label in the MIDDLE of the text is untouched ($(last_line))" $?
   SEAT_EVENT_DRY=1 "$SELF" tst "aide 6:41 AM: already stamped looking" >/dev/null 2>&1
   [ "$(last_line)" = "selftest 9:07 PM: already stamped looking" ]; chk "a leading stamp-looking label is always replaced (not idempotent by design)" $?
-  ! tail -n 5 "$L" | grep -v 'in the middle' | grep -Eq '6:1x|2:19|6:41' ; chk "typed clocks (6:1x, 2:19, 6:41) never reach the stored log lines" $?
+  ! tail -n 5 "$L" | sed -E 's/^[^|]+ \| //' | grep -v 'in the middle' | grep -Eq '6:1x|2:19|6:41' ; chk "typed clocks (6:1x, 2:19, 6:41) never reach the stored log lines" $?
   [ "$(wc -l <"$L")" = $((n0 + 5)) ] && [ "$(jq -r '.stamped' "$J")" = $((s0 + 5)) ] && [ "$(jq -r '.typed_label_replaced' "$J")" = $((t0 + 3)) ]; chk "counters: +5 stamped, +3 typed_label_replaced ($(jq -c '[.stamped,.typed_label_replaced]' "$J"))" $?
   SEAT_EVENT_DRY=1 "$SELF" tst "rb 6:2x AM: typed label body" >/dev/null 2>&1; SEAT_STAMP_NOW="9:08 PM" SEAT_EVENT_DRY=1 "$SELF" tst "typed label body" >/dev/null 2>&1
   [ "$(wc -l <"$L")" = $((n0 + 5)) ] && [ "$(jq -r '.dropped_dup' "$J")" = 3 ]; chk "debounce compares label-stripped bodies: a repeat with another typed/real clock is a dup (dropped_dup=$(jq -r '.dropped_dup' "$J"))" $?
@@ -157,6 +157,8 @@ selftest() {
   SEAT_EVENT_DRY=1 "$SELF" ctl "ctl line two" >/dev/null 2>&1; r2=$?
   [ "$r1" = 0 ] && [ "$r2" = 0 ] && [ ! -e "$EVENTS_DIR/ctl-events.log" ] && [ "$(wc -l <"$EVENTS_DIR/aide-events.log")" = 2 ]; chk "ctl alias: aide + ctl both append to aide-events.log (2 lines, no ctl-events.log)" $?
   "$SELF" nosuch "x" >/dev/null 2>&1; [ $? = 64 ]; chk "ctl alias does not admit other unknown seats (64)" $?
+  : >"$EVENTS_DIR/aide-events.log"; SEAT_EVENT_DRY=1 "$SELF" ops "ops line (A1296 rev181)" >/dev/null 2>&1; r3=$?
+  [ "$r3" = 0 ] && [ ! -e "$EVENTS_DIR/ops-events.log" ] && [ "$(wc -l <"$EVENTS_DIR/aide-events.log")" = 1 ]; chk "ops alias: ops, ctl and aide all append to aide-events.log, no ops-events.log" $?
   # --inbox-row prints the exact seats.tsv row (tabs), refuses a bad name
   [ "$("$SELF" --inbox-row aide)" = "$(printf 'aide\tinbox\t-\t0\t0\t-\t-')" ]; chk "--inbox-row aide prints the tab-separated row" $?
   "$SELF" --inbox-row 'bad name' >/dev/null 2>&1; [ $? = 64 ]; chk "--inbox-row refuses a bad seat name (64)" $?
@@ -173,6 +175,7 @@ fi
 SEAT="$1"; shift
 # ctl = the aide since 11-06 (#244, hermes-handover 2.3): `aide` is an alias of `ctl` once seats.tsv carries only the ctl row, and both write
 # aide-events.log, the path aide-inbox.sh reads (internal file names keep the old seat name; CLAUDE.md § CTL).
+[ "$SEAT" = ops ] && ! known_seat ops && known_seat ctl && SEAT=ctl   # ops = preferred name of ctl (A1296 rev181): same executor, same inbox log
 [ "$SEAT" = aide ] && ! known_seat aide && known_seat ctl && SEAT=ctl
 known_seat "$SEAT" || self_lane "$SEAT" || { echo "seat-event: unknown seat '$SEAT' in $SEATS" >&2; exit 64; }
 LINE="$(printf '%s' "$*" | tr '\r\n\t' '   ' | sed -E 's/^ +//; s/ +$//')"
