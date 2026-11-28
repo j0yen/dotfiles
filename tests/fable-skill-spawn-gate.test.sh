@@ -65,14 +65,24 @@ for f in "$R"/.claude/skills/*/SKILL.md; do
   else echo "FAIL $f fable-spawn without model: fable + effort max|xhigh|high"; fail=1; fi
 done
 # Mutations: a governed skill that loses its route effort / model / baseline must fail the check (the guard is not a skip).
-for sk in $(jq -r '.skills | keys[]' "$POL"); do
-  gov_ok "$POL" "$sk" || { echo "FAIL repo policy: $sk invalid"; fail=1; }
+# Never vacuous: the policy must be readable, valid JSON and govern at least one skill; the unmutated policy must pass gov_ok; every mutated file
+# must itself be valid JSON and differ from the policy before gov_ok is asked about it (a jq error or a no-op mutation would otherwise "refuse" for the wrong reason).
+[ -d "${T:-}" ] || { echo "FAIL \$T scratch dir not defined"; exit 1; }   # $T = the mktemp -d at the top of this file
+if [ ! -r "$POL" ] || ! jq -e . "$POL" >/dev/null 2>&1; then echo "FAIL policy.json missing/unreadable/invalid: $POL"; fail=1; GOV=""
+else GOV=$(jq -r '.skills | keys[]' "$POL" 2>/dev/null); fi
+[ -n "$GOV" ] || { echo "FAIL governed set is empty (mutation checks would pass vacuously)"; fail=1; }
+mut_refused() { # $1 = label, $2 = mutated file, $3 = skill
+  jq -e . "$2" >/dev/null 2>&1 || { echo "FAIL mutation $1: mutated file is not valid JSON"; fail=1; return; }
+  cmp -s "$2" "$POL" && { echo "FAIL mutation $1: mutation is a no-op (file identical to policy)"; fail=1; return; }
+  gov_ok "$2" "$3" && { echo "FAIL mutation: $1 still passes"; fail=1; } || echo "ok mutation: $1 refused"; }
+for sk in $GOV; do
+  gov_ok "$POL" "$sk" && echo "ok unmutated $sk passes gov_ok" || { echo "FAIL repo policy: $sk invalid"; fail=1; }
   jq -e --arg s "$sk" '.skills[$s].routes | to_entries | map(select(.value.deterministic != true)) | length > 0' "$POL" >/dev/null || continue
   jq --arg s "$sk" '.skills[$s].routes |= (to_entries | (map(select(.value.deterministic != true)) | .[0].key) as $k | map(if .key==$k then .value |= del(.effort) else . end) | from_entries)' "$POL" > "$T/mut-effort.json"
-  gov_ok "$T/mut-effort.json" "$sk" && { echo "FAIL mutation: $sk without a route effort still passes"; fail=1; } || echo "ok mutation: $sk route without effort refused"
+  mut_refused "$sk route without effort" "$T/mut-effort.json" "$sk"
   jq --arg s "$sk" '.skills[$s].routes |= (to_entries | (map(select(.value.deterministic != true)) | .[0].key) as $k | map(if .key==$k then .value.effort="max" else . end) | from_entries)' "$POL" > "$T/mut-max.json"
-  gov_ok "$T/mut-max.json" "$sk" && { echo "FAIL mutation: $sk with forbidden effort max still passes"; fail=1; } || echo "ok mutation: $sk route with effort max refused"
+  mut_refused "$sk route with forbidden effort max" "$T/mut-max.json" "$sk"
   jq --arg s "$sk" '.skills[$s].baseline="nonexistent"' "$POL" > "$T/mut-base.json"
-  gov_ok "$T/mut-base.json" "$sk" && { echo "FAIL mutation: $sk with a dangling baseline still passes"; fail=1; } || echo "ok mutation: $sk dangling baseline refused"
+  mut_refused "$sk dangling baseline" "$T/mut-base.json" "$sk"
 done
 exit $fail

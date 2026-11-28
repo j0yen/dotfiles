@@ -42,13 +42,22 @@ if [ "$rc" = 0 ] && [ "$(cat "$R/argv")" = "record --agent rb" ]; then pass "dec
 
 # 3. Deterministic clock (review F2/F3): the selftest runs on an injected clock. Before EXPIRES it passes whatever the wall clock says;
 # a clock past EXPIRES makes the armed-path cases fail (gate disarmed), so both armed and expired behavior are exercised.
-sc() { RW_SELFTEST_CLOCK=$(date -d "$1" +%s) HOME=$R/home WP_LIB=$here/../.local/lib/watcher-premise.sh bash "$bin/rb-reprice-watch.sh" --selftest 2>&1 | tail -n 1; }
-last=$(sc '2026-11-01 12:00'); [[ $last == "SELFTEST PASS"* ]] && pass "selftest passes on an injected pre-EXPIRES clock" || bad "pre-EXPIRES clock: ${last:0:100}"
-last=$(sc '2026-11-22 12:00'); [[ $last == "SELFTEST FAIL"* ]] && pass "selftest fails on an injected post-EXPIRES clock (disarmed)" || bad "post-EXPIRES clock did not fail: ${last:0:100}"
+exp=$(sed -n 's/^SLEEP=20;.*EXPIRES=\([0-9-]*\).*/\1/p' "$bin/rb-reprice-watch.sh" | head -n 1)
+[[ $exp =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || bad "could not extract EXPIRES from the watcher"
+sc() { RW_SELFTEST_CLOCK=$(date -d "$2" +%s) HOME=$R/home WP_LIB=$here/../.local/lib/watcher-premise.sh bash "$1" --selftest 2>&1 | tail -n 1; }
+# clocks are derived from the extracted EXPIRES (exp-7d, exp+1d), never hard-coded; a copy of the script with a later EXPIRES (every EXPIRES literal bumped) must behave the same.
+exp2=$(date -d "$exp + 30 days" +%F); mkdir -p "$R/later"; sed "s/$exp/$exp2/g" "$bin/rb-reprice-watch.sh" > "$R/later/rb-reprice-watch.sh"
+for v in "$bin/rb-reprice-watch.sh:$exp" "$R/later/rb-reprice-watch.sh:$exp2"; do
+  f=${v%%:*}; e=${v##*:}
+  last=$(sc "$f" "$(date -d "$e - 7 days" +%F) 12:00"); [[ $last == "SELFTEST PASS"* ]] && pass "selftest passes on a clock EXPIRES-7d ($e)" || bad "pre-EXPIRES clock ($e): ${last:0:100}"
+  last=$(sc "$f" "$(date -d "$e + 1 day" +%F) 12:00"); [[ $last == "SELFTEST FAIL"* ]] && pass "selftest fails on a clock EXPIRES+1d ($e; gate disarmed)" || bad "post-EXPIRES clock did not fail ($e): ${last:0:100}"
+done
+# the selftest makes no date call that bypasses the shadow: it is a function exported to children, and -d is honoured at any argv position
+d1=$(RW_SELFTEST_CLOCK=1000000 bash -c 'source <(sed -n "/^  date(){ local a=()/p;/^  export -f date/p" "$1"); RW_SELFTEST_CLOCK=1000000; date -u -d "+1 hour" +%s; date -u +%s; bash -c "date +%s"' _ "$bin/rb-reprice-watch.sh" 2>&1 | tr '\n' ' ')
+[ "$d1" = "1003600 1000000 1000000 " ] && pass "date shadow: -d after -u, no -d, and child bash all follow the injected clock" || bad "date shadow argv/export: '$d1'"
 
 # 4. Production isolation (review F2): the test-only knobs are not read outside --selftest. Extract the production rw_arm, run it with
 # ambient RW_ARM_EXPIRES / RW_SELFTEST_CLOCK set and no explicit expiry: wp_arm must receive "$EXPIRES 23:59:59".
-exp=$(sed -n 's/^SLEEP=20;.*EXPIRES=\([0-9-]*\).*/\1/p' "$bin/rb-reprice-watch.sh" | head -n 1)
 fn=$(awk '/^rw_arm\(\)\{/{f=1} f{print} f&&/^}/{exit}' "$bin/rb-reprice-watch.sh")
 [ -n "$exp" ] && [ -n "$fn" ] || bad "could not extract EXPIRES/rw_arm"
 got=$(bash -c 'EXPIRES='"$exp"'; rw_premise_cmd(){ echo p; }; wp_arm(){ echo "$3"; }; '"$fn"'; rw_arm /x' 2>&1)
