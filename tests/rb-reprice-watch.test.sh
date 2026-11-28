@@ -40,5 +40,22 @@ printf '#!/bin/bash\necho "$*" > "$FAKE_OUT"\n' > "$R/bin/ok-decide"; chmod +x "
 FAKE_OUT=$R/argv RW_DECIDE_REAL=$R/bin/ok-decide bash "$bin/rb-reprice-watch-decide.sh" record --agent rb; rc=$?
 if [ "$rc" = 0 ] && [ "$(cat "$R/argv")" = "record --agent rb" ]; then pass "decide wrapper passes argv through"; else bad "decide wrapper passthrough rc=$rc argv='$(cat "$R/argv" 2>/dev/null)'"; fi
 
+# 3. Deterministic clock (review F2/F3): the selftest runs on an injected clock. Before EXPIRES it passes whatever the wall clock says;
+# a clock past EXPIRES makes the armed-path cases fail (gate disarmed), so both armed and expired behavior are exercised.
+sc() { RW_SELFTEST_CLOCK=$(date -d "$1" +%s) HOME=$R/home WP_LIB=$here/../.local/lib/watcher-premise.sh bash "$bin/rb-reprice-watch.sh" --selftest 2>&1 | tail -n 1; }
+last=$(sc '2026-11-01 12:00'); [[ $last == "SELFTEST PASS"* ]] && pass "selftest passes on an injected pre-EXPIRES clock" || bad "pre-EXPIRES clock: ${last:0:100}"
+last=$(sc '2026-11-22 12:00'); [[ $last == "SELFTEST FAIL"* ]] && pass "selftest fails on an injected post-EXPIRES clock (disarmed)" || bad "post-EXPIRES clock did not fail: ${last:0:100}"
+
+# 4. Production isolation (review F2): the test-only knobs are not read outside --selftest. Extract the production rw_arm, run it with
+# ambient RW_ARM_EXPIRES / RW_SELFTEST_CLOCK set and no explicit expiry: wp_arm must receive "$EXPIRES 23:59:59".
+exp=$(sed -n 's/^SLEEP=20;.*EXPIRES=\([0-9-]*\).*/\1/p' "$bin/rb-reprice-watch.sh" | head -n 1)
+fn=$(awk '/^rw_arm\(\)\{/{f=1} f{print} f&&/^}/{exit}' "$bin/rb-reprice-watch.sh")
+[ -n "$exp" ] && [ -n "$fn" ] || bad "could not extract EXPIRES/rw_arm"
+got=$(bash -c 'EXPIRES='"$exp"'; rw_premise_cmd(){ echo p; }; wp_arm(){ echo "$3"; }; '"$fn"'; rw_arm /x' 2>&1)
+amb=$(RW_ARM_EXPIRES=2099-01-01 RW_SELFTEST_CLOCK=1 bash -c 'EXPIRES='"$exp"'; rw_premise_cmd(){ echo p; }; wp_arm(){ echo "$3"; }; '"$fn"'; rw_arm /x' 2>&1)
+[ "$got" = "$exp 23:59:59" ] && [ "$amb" = "$got" ] && pass "production rw_arm ignores ambient RW_ARM_EXPIRES / RW_SELFTEST_CLOCK ($amb)" || bad "production rw_arm got='$got' ambient='$amb'"
+n=$(grep -n 'RW_SELFTEST_CLOCK' "$bin/rb-reprice-watch.sh" | head -n 1 | cut -d: -f1); m=$(grep -n '^if \[ "${1:-}" = "--selftest" \]' "$bin/rb-reprice-watch.sh" | cut -d: -f1)
+{ [ -n "$n" ] && [ -n "$m" ] && [ "$n" -gt "$m" ] && ! grep -q 'RW_ARM_EXPIRES' "$bin/rb-reprice-watch.sh"; } && pass "clock knob appears only inside the --selftest branch; no RW_ARM_EXPIRES" || bad "clock knob outside selftest (n=$n m=$m)"
+
 [ "$fail" = 0 ] && echo "ALL PASS" || echo "SOME FAILED"
 exit "$fail"
