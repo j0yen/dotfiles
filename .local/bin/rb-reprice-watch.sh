@@ -97,7 +97,7 @@ rw_premise_cmd(){ # $1 = config.toml path -> the `bash -c` text wp_gate runs. LO
   local q; q=$(printf '%q' "$1")
   printf '%s' "c=$q; [ -r \"\$c\" ] || exit 2; grep -Eq '^host *= *\"redbaron\"' \"\$c\" || exit 1; m=\$(grep -E '^max_runs *=' \"\$c\" | head -1 | sed -E 's/^max_runs *= *([0-9]+).*/\\1/'); case \"\$m\" in ''|*[!0-9]*) exit 2;; esac; [ \"\$m\" -ge 1 ] && [ \"\$m\" -le 2 ] || exit 1; i=\$(awk '/^\\[/{s=(\$0 ~ /^\\[cargo_jobs\\.mem_caps_gb\\]/)} s && /^inner *=/{v=\$0; sub(/^inner *= */,\"\",v); sub(/[^0-9.].*/,\"\",v); print v; exit}' \"\$c\"); case \"\$i\" in ''|*[!0-9.]*) exit 1;; esac; exit 0"; }
 rw_arm(){ # $1 = config path for the premise, $2 = EXPIRES ISO (default: end of the EXPIRES day)
-  wp_arm rb-reprice-watch "$(rw_premise_cmd "$1")" "${2:-$EXPIRES 23:59:59}" "RedBaron runs wm-build host mode with 1 <= max_runs <= 2 and an inner cap configured (local config.toml only)" || true; }
+  wp_arm rb-reprice-watch "$(rw_premise_cmd "$1")" "${2:-${RW_ARM_EXPIRES:-$EXPIRES 23:59:59}}" "RedBaron runs wm-build host mode with 1 <= max_runs <= 2 and an inner cap configured (local config.toml only)" || true; }
 runs_to_1(){ # $1 why -> d-4acd reverse: max_runs 1 via limits-guard (set + enforce), logged
   if wp_gate && wp_emit_write limit redbaron:max_runs "max_runs -> 1 (d-4acd reverse: $1)" "$1" "wm-build-limits-guard set max_runs=<t4_lowered_from> (T4R restores it) or by hand"; then  # RWH3 gate: set + enforce are one write
     wm-build-limits-guard set max_runs=1 --by "watcher:rb-reprice-watch" "rb-reprice-watch: d-4acd reverse ($1)" >> "$LOG" 2>&1; log "max_runs->1 set rc=$?"
@@ -1089,7 +1089,7 @@ FAKEWB
   rm -rf "$t"; echo "RRS s1-s11 ok (s7 real wp_gate rc=0)"; }
 if [ "${1:-}" = "--circuit-gate" ]; then  # read-only W1 gate for wip-redrive.sh and the seat: prints "<ok|defer|unparsable> last_op=.. resets=.. why=..", exit 0 ok / 1 defer / 2 unparsable
   circuit_gate; rc=$?; echo "$CG_V last_op=$CG_OP resets=$CG_RESETS why=\"$CG_WHY\""; exit "$rc"; fi
-if [ "${1:-}" = "--selftest" ]; then
+if [ "${1:-}" = "--selftest" ]; then RW_ARM_EXPIRES=$(date -d "+1 day" "+%F %T")   # hermetic: fixtures arm with a near-future expiry so the real EXPIRES date is not a time bomb (selftest only; EXPIRES itself unchanged)
   # RWH4: hermetic - no host path, env var or state.db is needed; the lib falls back to the one next to this script when $HOME has none
   if [ ! -r "$WP_LIB" ]; then WP_LIB=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/watcher-premise.sh; [ -r "$WP_LIB" ] && . "$WP_LIB"; fi
   [ -r "$WP_LIB" ] || { echo "SELFTEST FAIL RWH3 shared lib not readable: $WP_LIB"; exit 1; }
