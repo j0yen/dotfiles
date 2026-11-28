@@ -36,4 +36,26 @@ run negative 78 "-5"
 run ok-int 0 "5"
 run ok-decimal 0 "2.50"
 run ok-trailing-comment 0 "5  # cap"
+# Deterministic weekday (review F5): a `date` stub in the throwaway $HOME/.local/bin (the script resets PATH to it) answers `+%u` from $FAKE_DOW (the script asks `TZ=America/Los_Angeles date +%u`);
+# every other date call goes to the real binary. Saturday takes the discover branch, any other weekday does not; assert the uv argv for both.
+REALDATE=$(command -v date)
+cat > "$BASE/home/.local/bin/date" <<EOS
+#!/bin/bash
+[ "\$*" = "+%u" ] && { echo "\$FAKE_DOW"; exit 0; }
+exec $REALDATE "\$@"
+EOS
+chmod +x "$BASE/home/.local/bin/date"
+dow() { # name dow expect_discover(1|0)
+  local name=$1 d=$2 want=$3 calls
+  : > "$BASE/home/uv.calls"
+  FAKE_DOW=$d SYNTHORG_CHAIN_LINK_MAX_USD_EXPLORE=5 HOME="$BASE/home" bash "$S" >/dev/null 2>&1
+  calls=$(grep 'chain run' "$BASE/home/uv.calls" | head -n 1)
+  if [ "$want" = 1 ]; then
+    case $calls in *"--discover --brief $BASE/briefs"*"--gold-drift"*"--competitor-watch"*) echo "PASS: $name chain run carries --discover/--gold-drift/--competitor-watch";; *) echo "FAIL: $name argv='$calls'"; fail=$((fail+1));; esac
+  else
+    case $calls in *--discover*|*--gold-drift*|*--competitor-watch*) echo "FAIL: $name weekday argv has discover flags: '$calls'"; fail=$((fail+1));; "") echo "FAIL: $name no chain run"; fail=$((fail+1));; *) echo "PASS: $name chain run has no discover flags";; esac
+  fi
+}
+dow saturday 6 1
+dow wednesday 3 0
 [ "$fail" = 0 ] && echo "ALL PASS" || { echo "$fail FAILED"; exit 1; }
