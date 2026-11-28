@@ -38,8 +38,8 @@ C026a	regrade 60-quota-stretch.conf	60 min	ryzen7,orch (tracked in dotfiles)	~/.
 C026b	grader batch	100 rows	carbon	swarm-decide wm_decide/regrade.py MAX_BATCH	cadence	Joe 10-31 10:2x PM "grade 100 per turn"	KEEP	rb	larger batch = throughput; confirm 100 is live (CLAUDE.md still says "rb, due 12:30 AM")	throughput: Joe 10-31 10:2x PM grade 100 per turn		joe-2026-10-31 #170
 C027	regrade MemoryMax	1500M	carbon	~/.config/systemd/user/swarm-decide-regrade.service:11	memory	none found	KEEP	aide	-			
 C028	regrade TimeoutStartSec	3660 s	carbon	~/.config/systemd/user/swarm-decide-regrade.service:12	hang-guard	Joe 10-24 "remove daily cap"	KEEP	aide	3600 s hang guard + margin			
-C029	seat-model hold (opus seats)	expires 2026-11-16	carbon	~/.config/wm-decide/seat-model-hold.json:7	expiry	approvals #155/#156	DEAD	aide	renewed ctl 11-10 1:2x AM: premise (opus correction share <= 25 % over last 20 graded rows) measured true (rb 0/20 on the operator card); EXPIRES 2026-11-16 in the hold file (rb key, line 7) | LAPSED 2026-11-28: past its expiry and not renewed; no live enforcement (gate-fix, A1572)		2026-11-16	
-C030	seat-model hold (ctl)	expires 2026-11-14	carbon	~/.config/wm-decide/seat-model-hold.json:37	expiry	approvals #191 ; #244 ; #245	DEAD	ctl	the aide key (EXPIRES 2026-11-07) lapsed when aide merged into ctl 11-06 (#244); the live hold is the ctl key, premise hermes-stage-a trial (Stage A live 7 days) | LAPSED 2026-11-28: past its expiry and not renewed; no live enforcement (gate-fix, A1572)		2026-11-14	
+C029	seat-model hold (opus seats)	expires 2026-11-16	carbon	~/.config/wm-decide/seat-model-hold.json:7	expiry	approvals #155/#156	KEEP	aide	renewed ctl 11-10 1:2x AM: premise (opus correction share <= 25 % over last 20 graded rows) measured true (rb 0/20 on the operator card); EXPIRES 2026-11-16 in the hold file (rb key, line 7)		2026-11-16	
+C030	seat-model hold (ctl)	expires 2026-11-14	carbon	~/.config/wm-decide/seat-model-hold.json:37	expiry	approvals #191 ; #244 ; #245	KEEP	ctl	the aide key (EXPIRES 2026-11-07) lapsed when aide merged into ctl 11-06 (#244); the live hold is the ctl key, premise hermes-stage-a trial (Stage A live 7 days)		2026-11-14	
 C031	429-watch MIN_AWAY	1200 s	carbon,ryzen7,orch	~/.local/bin/fleet-token-429-watch.sh:39	safety	none found	KEEP	aide	account failover ring, not rationing			
 C032	429-watch FLOOR	21600 s	carbon,ryzen7,orch	~/.local/bin/fleet-token-429-watch.sh:40	safety	none found	KEEP	aide	no flap back to a depleted account			
 C033	FLEET_TOKEN_STORE_MAX_DAYS	30 d	carbon	~/.local/bin/fleet-token-429-watch.sh:56	expiry	none found	KEEP	aide	-			
@@ -161,7 +161,7 @@ C144	ryzen7-pressure-guard cadence	5 min	ryzen7	ryzen7-pressure-guard.timer:5	ca
 C145	burst-idle-guard cadence	5 min	ryzen7,orch	burst-idle-guard.timer:6	cadence	none found	KEEP	r7	-			
 C146	r7-tmp-inode-guard cadence	5 min	ryzen7	r7-tmp-inode-guard.timer:5	cadence	none found	KEEP	r7	-			
 C147	hand-pr-land-driver cadence / timeout	10 min / 1800 s	ryzen7,orch	hand-pr-land-driver.timer:7 ; .service:16	cadence	#194 merge all now	KEEP	r7	-			
-C148	hand-pr-land-driver EXPIRES	2026-11-15 12:00	ryzen7,orch	hand-pr-land-driver.service:7	expiry	watcher rule	DEAD	r7	- | LAPSED 2026-11-28: past its expiry and not renewed; no live enforcement (gate-fix, A1572)	wm-decide importable + rb-merge.sh present + aide-verifier.sh supports --timeout	2026-11-15	
+C148	hand-pr-land-driver EXPIRES	2026-11-15 12:00	ryzen7,orch	hand-pr-land-driver.service:7	expiry	watcher rule	KEEP	r7	-	wm-decide importable + rb-merge.sh present + aide-verifier.sh supports --timeout	2026-11-15	
 C149	operator-overlap-digest TimeoutStartSec	60	ryzen7,orch	operator-overlap-digest.service:6	hang-guard	none found	KEEP	r7	-			
 C150	r7-land-hold-watch	30 s / 120 s / 256M	ryzen7	r7-land-hold-watch.timer:5 ; .service:5-6	memory	none found	KEEP	r7	-			
 C151	r7-wlmf-guard cadence	15 s	ryzen7	r7-wlmf-guard.timer:5	cadence	none found	KEEP	r7	-			
