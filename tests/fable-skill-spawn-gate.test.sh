@@ -41,9 +41,13 @@ jq -e '.hooks.PreToolUse[] | select(.matcher=="Skill") | .hooks[0] | select(.com
   && echo "ok wired first on Skill" || { echo "FAIL not wired first in settings.json"; fail=1; }
 jq -e '[.. | .command? // empty | strings | select(endswith("dream-spawn-gate.sh"))] | length == 0' "$S" >/dev/null \
   && echo "ok old dream-spawn-gate unwired" || { echo "FAIL dream-spawn-gate.sh still wired"; fail=1; }
-# No drift: every live fable-spawn skill on this host pins model: fable + an effort (max|xhigh|high).
-for f in "$HOME"/.claude/skills/*/SKILL.md; do
+# No drift: every repo fable-spawn skill pins model: fable + an effort (max|xhigh|high), except the skills the routing policy
+# governs (A1300: their model/effort come from .config/skill-routing/policy.json). Hermetic: reads the repo, never $HOME.
+R="$(cd "$(dirname "$0")/.." && pwd)"
+gov=$(jq -r '.skills | keys[]' "$R/.config/skill-routing/policy.json")
+for f in "$R"/.claude/skills/*/SKILL.md; do
   [ -r "$f" ] || continue
+  printf '%s\n' "$gov" | grep -qx "$(basename "$(dirname "$f")")" && continue
   fmx=$(awk 'NR==1&&$0!="---"{exit} NR==1{next} $0=="---"{exit} {print}' "$f")
   printf '%s\n' "$fmx" | grep -qE '^fable-spawn:[[:space:]]*true' || continue
   if printf '%s\n' "$fmx" | grep -qE '^model:[[:space:]]*fable' && printf '%s\n' "$fmx" | grep -qE '^effort:[[:space:]]*(max|xhigh|high)'; then
