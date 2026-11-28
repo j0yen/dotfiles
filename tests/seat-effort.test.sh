@@ -12,5 +12,6 @@ for f in settings.json ctl-settings.json; do
 done
 A="$HOME/.claude/settings.local.json"
 if [ -f "$A" ]; then [ "$(jq -r '.env.CLAUDE_CODE_EFFORT_LEVEL // "unset"' "$A")" = unset ]; ok "aide settings.local.json effort untouched" $?; else echo "skip - no $A"; fi
-! grep -q -- '--effort' "$here/.local/bin/seat-tick.sh"; ok "seat-tick.sh argv carries no --effort (argv tests unchanged)" $?
+# A1300 E1: seat-tick.sh may pass --effort, but only from seat_hold_effort (the hold file), never a literal level.
+! grep -qE -- '--effort[ =]+["'"'"']?(low|medium|high|xhigh|max)' "$here/.local/bin/seat-tick.sh" && grep -q -- '--effort "\$_ef"' "$here/.local/bin/seat-tick.sh"; ok "seat-tick.sh --effort comes only from seat_hold_effort, no literal level" $?
 exit $fail
