@@ -15,6 +15,7 @@ echo "uv $*" >> "$HOME/uv.calls"; exit 0
 EOS
 chmod +x "$BASE/home/.local/bin/uv"
 fail=0
+export NIGHTLY_DISCOVER_BRIEF="$BASE/briefs"   # Saturday (PT) takes the discover branch, which requires it; keeps the test day-independent
 run() { # name expected_rc value|UNSET
   local name=$1 want=$2 val=$3 rc
   : > "$BASE/home/uv.calls"
