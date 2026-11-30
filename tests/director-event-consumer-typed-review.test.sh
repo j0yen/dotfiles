@@ -97,6 +97,11 @@ elif cmd == "gate":
         json.dump({"head": head, "producer": "p%d" % i}, open(os.path.join(rdir, "gate-receipts", "p%d.prov.json" % i), "w"))
 PY
 }
+# PRD home provenance (step 2, as tests/test_work_binding.py): the PRD home is a git work tree whose HEAD carries the PRD. prd_git commits revision 1;
+# prd_successor commits a real successor revision (a changed requirement) that a supersession then names.
+GITID=(-c user.name=fixture -c user.email=fixture@invalid -c commit.gpgsign=false)
+prd_git(){ git -C "$BUILDER/PRDs" init -q && git -C "$BUILDER/PRDs" add -A && git -C "$BUILDER/PRDs" "${GITID[@]}" commit -q -m "fixture PRD revision 1"; }
+prd_successor(){ printf '\n- R2. successor requirement revision (fixture)\n' >> "$BUILDER/PRDs/build-queue/PRD-synthorg-x.md" && git -C "$BUILDER/PRDs" add -A && git -C "$BUILDER/PRDs" "${GITID[@]}" commit -q -m "fixture PRD successor revision 2"; }
 blob(){ git hash-object "$BUILDER/PRDs/build-queue/PRD-synthorg-x.md"; }
 digest(){ wmd intake prd-digest --file "$BUILDER/PRDs/build-queue/PRD-synthorg-x.md" | jget 'd["prd_req_digest"]'; }
 wmd(){ "$T/wmd" "$@"; }
@@ -109,10 +114,11 @@ fresh(){ # one private world: canonical store, builder, consumer state, stubs
   export WM_ASKS_CMD="$T/wmd" HOLD_GATE="$T/hold" DIRECTOR_ACTIVE_CMD="$T/active" DIRECTOR_LAUNCH_CMD="$T/legacy-launcher" DIRECTOR_HERMES_CMD=/bin/false
   export DIRECTOR_REVIEW_LAUNCH_CMD="$T/rlaunch" DIRECTOR_REVIEW_PROBE_CMD="$T/rprobe" DIRECTOR_REVIEW_ROOT="$T/reviews$1" WM_INGEST_WMBUILD_BIN="$T/active"
   unset DIRECTOR_CRASH_AT DIRECTOR_CONSUMER
-  builder init; builder gate "$HEAD1" 901
+  builder init; prd_git; builder gate "$HEAD1" 901
   OB=$(wmd asks add --owner hermes --due 2026-11-23T09:00 --what "build PRD-synthorg-x" --check "test -n x" --by hermes | grep -o 'A[0-9]*' | head -1)
   OBREV=$(sq "SELECT rev FROM asks WHERE ask_id='$OB'")
-  ENVL="{\"authorized_by\":\"hermes\",\"obligation_id\":\"$OB\",\"requirement_rev\":$OBREV,\"authority_ref\":\"ledger:A1296\",\"origin\":\"adopted:ledger:A1296\",\"target\":\"synthorg\",\"prd_repo\":\"j0yen/PRDs\",\"prd_path\":\"build-queue/PRD-synthorg-x.md\",\"prd_home\":\"$BUILDER/PRDs\",\"prd_blob\":\"$(blob)\",\"prd_req_digest\":\"$(digest)\",\"builder_host\":\"$HOST\",\"builder_state_dir\":\"$BUILDER/wmb-state\",\"run_id\":577,\"author_lineage\":[\"wm-build:$HOST:run/577\"],\"harness\":\"fixture:tests/director-event-consumer-typed-review.test.sh\"}"
+  OBROW=$(sq "SELECT row_id FROM asks WHERE ask_id='$OB'")      # the obligation's creating decision row: its S2 authority (hermes-created)
+  ENVL="{\"authorized_by\":\"hermes\",\"obligation_id\":\"$OB\",\"requirement_rev\":$OBREV,\"authority_ref\":\"decision:$OBROW\",\"origin\":\"adopted:ledger:$OB\",\"target\":\"synthorg\",\"prd_repo\":\"j0yen/PRDs\",\"prd_path\":\"build-queue/PRD-synthorg-x.md\",\"prd_home\":\"$BUILDER/PRDs\",\"prd_blob\":\"$(blob)\",\"prd_req_digest\":\"$(digest)\",\"builder_host\":\"$HOST\",\"builder_state_dir\":\"$BUILDER/wmb-state\",\"run_id\":577,\"author_lineage\":[\"wm-build:$HOST:run/577\"],\"harness\":\"fixture:tests/director-event-consumer-typed-review.test.sh\"}"
   [ -n "${NOBIND:-}" ] && return 0     # build-added AC1 world: a store that has not bound, so no Increment 1 schema exists yet
   BID=$(wmd intake bind --envelope "$ENVL" | jget 'd["binding_id"]')
 }
@@ -264,9 +270,20 @@ chk "T13 one launch across two consumers" '[ "$(cnt rlaunch.log)" = 1 ] && [ "$(
 echo "== T14 wrong origin: a binding whose host is not the builder produces no action and nothing runs"
 fresh 14; cutover
 OB2=$(wmd asks add --owner hermes --due 2026-11-23T09:00 --what "other" --check "test -n x" --by hermes | grep -o 'A[0-9]*' | head -1)
-B2=$(wmd intake bind --envelope "{\"authorized_by\":\"hermes\",\"obligation_id\":\"$OB2\",\"requirement_rev\":$(sq "SELECT rev FROM asks WHERE ask_id='$OB2'"),\"authority_ref\":\"ledger:A1296\",\"origin\":\"adopted:ledger:A1296\",\"target\":\"synthorg\",\"prd_repo\":\"j0yen/PRDs\",\"prd_path\":\"build-queue/PRD-synthorg-x.md\",\"prd_home\":\"$BUILDER/PRDs\",\"prd_blob\":\"$(blob)\",\"prd_req_digest\":\"$(digest)\",\"builder_host\":\"$HOST-other\",\"builder_state_dir\":\"$BUILDER/wmb-state\",\"run_id\":578,\"author_lineage\":[\"x\"],\"harness\":\"fixture:tests/director-event-consumer-typed-review.test.sh\"}" | jget 'd["binding_id"]')
+B2=$(wmd intake bind --envelope "{\"authorized_by\":\"hermes\",\"obligation_id\":\"$OB2\",\"requirement_rev\":$(sq "SELECT rev FROM asks WHERE ask_id='$OB2'"),\"authority_ref\":\"decision:$(sq "SELECT row_id FROM asks WHERE ask_id='$OB2'")\",\"origin\":\"adopted:ledger:$OB2\",\"target\":\"synthorg\",\"prd_repo\":\"j0yen/PRDs\",\"prd_path\":\"build-queue/PRD-synthorg-x.md\",\"prd_home\":\"$BUILDER/PRDs\",\"prd_blob\":\"$(blob)\",\"prd_req_digest\":\"$(digest)\",\"builder_host\":\"$HOST-other\",\"builder_state_dir\":\"$BUILDER/wmb-state\",\"run_id\":578,\"author_lineage\":[\"x\"],\"harness\":\"fixture:tests/director-event-consumer-typed-review.test.sh\"}" | jget 'd["binding_id"]')
 WM_INGEST_SSH="$SD/tests/fake_builder_ssh.py" wmd intake ingest --binding "$B2" >"$T/wo.json" 2>/dev/null; rc=$?
 chk "T14 refused wrong-origin (exit 66), no action" '[ "$rc" = 66 ] && grep -q wrong-origin "$T/wo.json" && [ "$(sq "SELECT COUNT(*) FROM action_meta")" = 0 ]'
+
+echo "== T14n unverifiable provenance: a plain-directory PRD home, or a blob the home does not hold, is refused prd-revision-unverifiable (exit 66); nothing is bound"
+NOBIND=1 fresh 14n; cutover
+PLAIN="$T/plain14n"; mkdir -p "$PLAIN/build-queue"; cp "$BUILDER/PRDs/build-queue/PRD-synthorg-x.md" "$PLAIN/build-queue/"
+ENVN=$(python3 -c 'import json,sys; e=json.loads(sys.argv[1]); e["prd_home"]=sys.argv[2]; print(json.dumps(e))' "$ENVL" "$PLAIN")
+wmd intake bind --envelope "$ENVN" >"$T/neg14n-a.txt" 2>&1; rc_a=$?
+ENVU=$(python3 -c 'import json,sys; e=json.loads(sys.argv[1]); e["prd_blob"]="1"*40; print(json.dumps(e))' "$ENVL")
+wmd intake bind --envelope "$ENVU" >"$T/neg14n-b.txt" 2>&1; rc_b=$?
+chk "T14n a plain-directory PRD home is refused (exit 66, prd-revision-unverifiable)" '[ "$rc_a" = 66 ] && grep -q prd-revision-unverifiable "$T/neg14n-a.txt"'
+chk "T14n an unknown blob in the git PRD home is refused (exit 66, prd-revision-unverifiable)" '[ "$rc_b" = 66 ] && grep -q prd-revision-unverifiable "$T/neg14n-b.txt"'
+chk "T14n nothing is bound by either refused envelope" '[ "$(sq "SELECT COUNT(*) FROM work_bindings" 2>/dev/null || echo 0)" = 0 ]'
 
 echo "== T15 a newer head arrives while the older review runs: the older one finishes against its own head (labelled); the newer one launches once"
 fresh 15; cutover; ingest >/dev/null; OLD=$(act); run
@@ -400,7 +417,8 @@ chk "T25 legacy launch not refused by the typed variables (rc 0, one legacy laun
 # consumes 2026-11-22-wintermute-increment1-review-action-5whys.md#mechanism:4 (kills mutant D10; mutants carry their AC and finding in mutants/mutant-tags.tsv)
 echo "== T26 the binding is superseded while a review runs and the reviewer then dies with no result: nothing is relaunched (store check before every relaunch)"
 fresh 26; cutover; ingest >/dev/null; A=$(act); run
-wmd intake supersede --envelope "$(python3 -c 'import json,sys; e=json.loads(sys.argv[1]); e.update(supersedes=sys.argv[2], supersede_reason="successor requirement revision", author_lineage=e["author_lineage"]+["dream:r2"]); print(json.dumps(e))' "$ENVL" "$BID")" >/dev/null
+prd_successor   # a real successor commit in the PRD home; the superseding envelope names its blob and digest
+wmd intake supersede --envelope "$(python3 -c 'import json,sys; e=json.loads(sys.argv[1]); e.update(supersedes=sys.argv[2], supersede_reason="successor requirement revision", author_lineage=e["author_lineage"]+["dream:r2"], prd_blob=sys.argv[3], prd_req_digest=sys.argv[4]); print(json.dumps(e))' "$ENVL" "$BID" "$(blob)" "$(digest)")" >/dev/null
 rm -f "$STUB/live-$(rec $A unit)"; run; run
 chk "T26 one launch, one launch effect, record ended superseded" '[ "$(cnt rlaunch.log)" = 1 ] && [ "$(sq "SELECT COUNT(*) FROM effects WHERE ask_id='"'"'$A'"'"'")" = 1 ] && [ "$(rec $A state)" = superseded ] && [ "$(rec $A code)" = binding-superseded ]'
 
