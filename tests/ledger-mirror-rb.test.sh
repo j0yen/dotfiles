@@ -66,5 +66,27 @@ for round in 1 2; do
     check "r$round d-${kind%%:*}: no tmp or zst.tmp left" nolitter
   done
 done
+
+# A1766 leak guard: stale work dir from a SIGKILLed run is swept; a held lock skips; killed run leaves nothing; low space refuses.
+rm -rf "$RH"; mkdir -p "$SD"
+mkdir -p "$W/ledger-mirror.AAAAAA"; echo junk > "$W/ledger-mirror.AAAAAA/db-journal"
+run; rc=$?
+check "leak a: stale work dir swept, run ok" [ $rc -eq 0 ] && check "leak a: no litter" nolitter
+( exec 9>"$W/ledger-mirror-rb.lock"; flock -n 9; LEDGER_MIRROR_LOCK="$W/ledger-mirror-rb.lock" run; echo $? > "$W/rc"; )
+check "leak b: held lock skips with exit 0" [ "$(cat "$W/rc")" = 0 ]
+check "leak b: skip message" grep -q 'previous run still active' "$W/err"
+rm -f "$W/ledger-mirror-rb.lock"
+cat > "$BIN/zstd" <<'S'
+#!/usr/bin/env bash
+sleep 30
+S
+chmod +x "$BIN/zstd"
+PATH=$BIN:$PATH FAKE_RH=$RH TMPDIR=$W LEDGER_MIRROR_SRC=$SRC LEDGER_MIRROR_HOST=fakehost bash "$SCRIPT" >/dev/null 2>&1 &
+pid=$!; sleep 2; kill -TERM $pid; wait $pid 2>/dev/null
+rm -f "$W/ledger-mirror-rb.lock"
+check "leak c: TERM mid-run leaves no work dir" nolitter
+rm -f "$BIN/zstd"
+rc=0; PATH=$BIN:$PATH FAKE_RH=$RH TMPDIR=$W LEDGER_MIRROR_SRC=$SRC LEDGER_MIRROR_HOST=fakehost bash -c 'df(){ printf "Avail\n1000\n"; }; export -f df; bash "$0"' "$SCRIPT" >"$W/out" 2>"$W/err" || rc=$?
+check "leak d: low space refuses with 75" [ $rc -eq 75 ]
 echo "passed=$pass failed=$fail"
 [ $fail -eq 0 ]
