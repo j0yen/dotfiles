@@ -12,9 +12,9 @@ DST_DIR=${LEDGER_MIRROR_DST_DIR:-'~/.local/state/swarm-decide'}
 DST=decisions-carbon.sqlite
 SNAP=${LEDGER_MIRROR_SNAP:-$HOME/.cache/ledger-mirror/snapshot.sqlite}
 LOCK=${LEDGER_MIRROR_LOCK:-$(dirname "$SNAP")/lock}   # fixed path next to the snapshot: every invocation (timer or manual) shares it
+mkdir -p "$(dirname "$SNAP")" "$(dirname "$LOCK")"
 exec 9>"$LOCK"
 flock -n 9 || { echo "ledger-mirror-rb: previous run still active; skipping" >&2; exit 0; }
-mkdir -p "$(dirname "$SNAP")"
 # Leak guard: the snapshot has one fixed name, so a killed run can leave at most one file, removed here under the lock.
 clean_snap() { rm -f -- "$SNAP" "$SNAP-journal" "$SNAP-wal" "$SNAP-shm"; }
 clean_snap

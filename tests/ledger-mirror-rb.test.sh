@@ -94,6 +94,15 @@ pid=$!; sleep 2; kill -TERM $pid; wait $pid 2>/dev/null
 check "leak c: TERM mid-run leaves no snapshot" nolitter
 rc=0; PATH=$BIN:$PATH FAKE_RH=$RH TMPDIR=$W LEDGER_MIRROR_SRC=$SRC LEDGER_MIRROR_SNAP=$SNAP LEDGER_MIRROR_HOST=fakehost bash -c 'df(){ printf "Avail\n1000\n"; }; export -f df; bash "$0"' "$SCRIPT" >"$W/out" 2>"$W/err" || rc=$?
 check "leak d: low space refuses with 75" [ $rc -eq 75 ]
+# first run on a host where the snapshot/lock directory does not exist yet (independent review blocking finding)
+rm -rf "$RH" "$W/fresh"; mkdir -p "$SD"; rm -f "$BIN/rsync"; cp /dev/null "$W/ign"
+cat > "$BIN/rsync" <<'S'
+#!/usr/bin/env bash
+src=${*: -2:1}; dst=${*: -1}; p=${dst#*:}; p=${p/#\~/$FAKE_RH}; cp "$src" "$p"
+S
+chmod +x "$BIN/rsync"
+PATH=$BIN:$PATH FAKE_RH=$RH TMPDIR=$W LEDGER_MIRROR_SRC=$SRC LEDGER_MIRROR_SNAP=$W/fresh/sub/snapshot.sqlite LEDGER_MIRROR_HOST=fakehost bash "$SCRIPT" >"$W/out" 2>"$W/err"; rc=$?
+check "fresh host: missing snapshot dir is created, run ok" [ $rc -eq 0 ]
 # real rsync end to end (independent review, A1766): delta delivery through the persistent stage, and rsync must be told -I
 rm -rf "$RH"; mkdir -p "$SD"; rm -f "$BIN/rsync"
 run; rc=$?
