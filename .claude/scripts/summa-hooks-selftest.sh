@@ -340,6 +340,18 @@ git -C "$seed" add wiki/log.md
 git -C "$seed" commit --quiet -m seed
 git -C "$seed" push --quiet -u origin main >/dev/null 2>&1
 
+# git shim: records every git argv the hook runs (SHIM_LOG) and execs the real git, so the cases
+# can observe which pull/fetch command was attempted, independently of the hook's own log lines.
+real_git="$(command -v git)"
+shim_dir="$sync_tmp/shim"
+mkdir -p "$shim_dir"
+cat > "$shim_dir/git" <<SHIMEOF
+#!/bin/sh
+[ -n "\$SHIM_LOG" ] && printf '%s\\n' "\$*" >> "\$SHIM_LOG"
+exec "$real_git" "\$@"
+SHIMEOF
+chmod +x "$shim_dir/git"
+
 # ---- Case 19: clone-if-absent -----------------------------------------------
 vault19="$sync_tmp/vault19"
 sync_log19="$sync_tmp/sync19.log"
@@ -370,7 +382,7 @@ else
     fail "case20_vault_sync_pull_preserves_untracked"
 fi
 
-# ---- Case 21: diverged local commit — autostash + rebase succeeds --------
+# ---- Case 21: diverged local commit — ff-only: no rebase, local HEAD unchanged (A1296 G5) --
 vault21="$sync_tmp/vault21"
 git clone --quiet "$bare" "$vault21" >/dev/null 2>&1
 git -C "$vault21" config user.email test@test.com
@@ -384,21 +396,35 @@ git -C "$seed" add wiki/case21-remote.md
 git -C "$seed" commit --quiet -m "case21 remote update"
 git -C "$seed" push --quiet >/dev/null 2>&1
 
+head21_before="$(git -C "$vault21" rev-parse HEAD)"
 sync_log21="$sync_tmp/sync21.log"
-out="$(SUMMA_VAULT="$vault21" SYNC_LOG="$sync_log21" bash "$SYNC")"
-if [ -z "$out" ] && [ -f "$vault21/scratch-untracked.txt" ] \
-    && [ -f "$vault21/wiki/case21-local.md" ] && [ -f "$vault21/wiki/case21-remote.md" ] \
-    && git -C "$vault21" log --oneline | grep -q "case21 local divergent commit" \
-    && grep -q ' pull ok$' "$sync_log21"; then
+shim21="$sync_tmp/shim21.log"
+out="$(PATH="$shim_dir:$PATH" SHIM_LOG="$shim21" SUMMA_VAULT="$vault21" SYNC_LOG="$sync_log21" bash "$SYNC")"
+rc21=$?
+head21_after="$(git -C "$vault21" rev-parse HEAD)"
+if [ -z "$out" ] && [ "$rc21" -eq 0 ] && [ -f "$vault21/scratch-untracked.txt" ] \
+    && [ -f "$vault21/wiki/case21-local.md" ] && [ ! -e "$vault21/wiki/case21-remote.md" ] \
+    && [ "$head21_before" = "$head21_after" ] \
+    && [ ! -d "$vault21/.git/rebase-merge" ] && [ ! -d "$vault21/.git/rebase-apply" ] \
+    && grep -Eqi ' pull fail .*(fast-forward|diverging)' "$sync_log21" && ! grep -q ' pull ok$' "$sync_log21"; then
     ok
 else
-    fail "case21_vault_sync_diverged_rebase_succeeds"
+    fail "case21_vault_sync_diverged_ff_only_no_rebase"
 fi
 
-# ---- Case 22: remote unreachable -> logs fail, exits 0, within timeout ----
+# ---- Case 21c: control on the command line, not the outcome — the hook pulled with --ff-only and never with a
+#      rebase/autostash/merge flag (the pre-G5 command), read from the git shim record ----
+if grep -Eq '(^| )pull( .*)? --ff-only( |$)' "$shim21" \
+    && ! grep -Eq '(^| )pull( |$).*(--rebase|--autostash|--no-rebase|--no-ff|--no-edit)' "$shim21"; then
+    ok
+else
+    fail "case21c_pull_command_is_ff_only_no_rebase_flags"
+fi
+
+# ---- Case 22: origin but no upstream -> logs skip no-upstream, no pull, no fetch (A1296 r4 G5) --
 vault22="$sync_tmp/vault22"
 mkdir -p "$vault22/wiki"
-git init --quiet "$vault22" >/dev/null 2>&1
+git init --quiet -b main "$vault22" >/dev/null 2>&1
 git -C "$vault22" config user.email test@test.com
 git -C "$vault22" config user.name Test
 git -C "$vault22" remote add origin "https://127.0.0.1:1/no-such-repo.git"
@@ -408,14 +434,55 @@ git -C "$vault22" commit --quiet -m x
 
 sync_log22="$sync_tmp/sync22.log"
 t0=$(date +%s)
-out="$(timeout 50 env SUMMA_VAULT="$vault22" SYNC_LOG="$sync_log22" bash "$SYNC")"
+shim22="$sync_tmp/shim22.log"
+out="$(timeout 50 env PATH="$shim_dir:$PATH" SHIM_LOG="$shim22" SUMMA_VAULT="$vault22" SYNC_LOG="$sync_log22" bash "$SYNC")"
 rc=$?
 t1=$(date +%s)
 elapsed=$((t1 - t0))
-if [ -z "$out" ] && [ "$rc" -eq 0 ] && [ "$elapsed" -lt 50 ] && grep -q ' pull fail ' "$sync_log22"; then
+if [ -z "$out" ] && [ "$rc" -eq 0 ] && [ "$elapsed" -lt 50 ] \
+    && grep -q ' skip no-upstream$' "$sync_log22" && ! grep -q ' pull ' "$sync_log22" \
+    && [ ! -e "$vault22/.git/FETCH_HEAD" ]; then
     ok
 else
-    fail "case22_vault_sync_remote_unreachable (rc=$rc elapsed=${elapsed}s)"
+    fail "case22_vault_sync_no_upstream_skips (rc=$rc elapsed=${elapsed}s)"
+fi
+
+# ---- Case 22c: control on the command line — the shim saw no pull and no fetch for the no-upstream vault ----
+if [ -s "$shim22" ] && ! grep -Eq '(^| )(pull|fetch)( |$)' "$shim22"; then
+    ok
+else
+    fail "case22c_no_pull_or_fetch_command_without_upstream"
+fi
+
+# ---- Case 23: remote unreachable WITH an upstream -> logs pull fail, exits 0, within timeout --
+vault23="$sync_tmp/vault23"
+mkdir -p "$vault23/wiki"
+git init --quiet -b main "$vault23" >/dev/null 2>&1
+git -C "$vault23" config user.email test@test.com
+git -C "$vault23" config user.name Test
+git -C "$vault23" remote add origin "https://127.0.0.1:1/no-such-repo.git"
+echo x > "$vault23/wiki/log.md"
+git -C "$vault23" add wiki/log.md
+git -C "$vault23" commit --quiet -m x
+git -C "$vault23" update-ref refs/remotes/origin/main HEAD
+git -C "$vault23" config branch.main.remote origin
+git -C "$vault23" config branch.main.merge refs/heads/main
+
+sync_log23="$sync_tmp/sync23.log"
+shim23="$sync_tmp/shim23.log"
+t0=$(date +%s)
+out="$(timeout 60 env PATH="$shim_dir:$PATH" SHIM_LOG="$shim23" SUMMA_VAULT="$vault23" SYNC_LOG="$sync_log23" bash "$SYNC")"
+rc=$?
+t1=$(date +%s)
+elapsed=$((t1 - t0))
+# a real attempt: the shim saw 'pull --ff-only', the log carries git's connection error (not the generic
+# 'unknown error' of an empty stderr), and the hook returned well inside its own 45 s timeout
+if [ -z "$out" ] && [ "$rc" -eq 0 ] && [ "$elapsed" -lt 10 ] \
+    && grep -Eq '(^| )pull( .*)? --ff-only( |$)' "$shim23" \
+    && grep -Eq ' pull fail .*(unable to access|Failed to connect|Could not resolve|Connection refused)' "$sync_log23"; then
+    ok
+else
+    fail "case23_vault_sync_remote_unreachable_with_upstream (rc=$rc elapsed=${elapsed}s)"
 fi
 
 echo "$OK ok, $FAIL FAIL"

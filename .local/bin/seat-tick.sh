@@ -566,14 +566,16 @@ FAKE
   [ -e "$T/dash/rb.lock" ] && [ -s "$T/dash/rb-tick-last.log" ]; chk "rb: lock path rb.lock, log rb-tick-last.log" $?
   [ "$(jseat rb .sends_total)" = 1 ] && [ "$(jseat rb .last_prompt_kind)" = tick ] && [ "$(jseat rb .last_exit)" = 0 ] && [ "$(jseat rb .status_file)" = null ] && [ "$(jseat rb .approvals_seen)" = 0 ]; chk "rb: state rb-tick.json sends_total=1 kind=tick exit 0 status_file null approvals_seen 0" $?
   [ "$(j .sends_total)" = "$(jq -r .sends_total "$T/dash/ctl-tick.json")" ] && [ "$(j .last_prompt_kind)" = sweep ]; chk "rb tick did not touch ctl-tick.json" $?
-  # pull step: a new commit on the remote reaches the next tick
+  # (A1296 G11) the tick runs no git command in the vault: a new remote commit does NOT reach the next
+  # tick (the memory-sync unit delivers it), and the notes checkout's HEAD and reflog stay as they were
   ( cd "$T" && git clone -q remote.git other && cd other && sed -i 's/CLEARWATER: first-pass yield >= 60 % v1/CLEARWATER: first-pass yield >= 60 % v2-pulled/' wiki/goal.md && $G commit -qam v2 && $G push -q origin HEAD:main ) >/dev/null 2>&1
+  h0="$(git -C "$T/notes" rev-parse HEAD)"; r0="$(git -C "$T/notes" reflog | wc -l)"
   FAKE_SLEEP=0 "$SELF" rb >/dev/null 2>&1
-  pl rb 2 | grep -q 'v2-pulled' && [ "$(jseat rb .sends_total)" = 2 ] && pl rb 1 | grep -Eq "tick=2 events_new=0\$"; chk "rb: git pull --ff-only ran (remote v2 line reached the prompt, tick=2)" $?
-  # pull failure: remote gone -> local copy, prefixed
+  ! pl rb 2 | grep -q 'v2-pulled' && [ "$(git -C "$T/notes" rev-parse HEAD)" = "$h0" ] && [ "$(git -C "$T/notes" reflog | wc -l)" = "$r0" ] && [ "$(jseat rb .sends_total)" = 2 ] && pl rb 1 | grep -Eq "tick=2 events_new=0\$"; chk "rb: no git in the vault (A1296 G11): remote v2 not pulled, notes HEAD and reflog unchanged, tick=2" $?
+  # remote unreachable: the tick reads the local copy as always, with no pull-failure prefix
   mv "$T/remote.git" "$T/remote.gone"
   FAKE_SLEEP=0 "$SELF" rb >/dev/null 2>"$T/erbp"; rc=$?
-  [ "$rc" = 0 ] && [ "$(pl rb 2)" = "goal.md pull FAILED, local copy: $(grep -m1 '^/goal CLEARWATER:' "$GOAL_MD")" ]; chk "rb: pull failure -> 'goal.md pull FAILED, local copy: ' + local line, tick still runs" $?
+  [ "$rc" = 0 ] && [ "$(pl rb 2)" = "$(grep -m1 '^/goal CLEARWATER:' "$GOAL_MD")" ]; chk "rb: remote unreachable -> local goal line, no pull attempted, tick still runs" $?
   mv "$T/remote.gone" "$T/remote.git"
   # no goal line at all -> refuse, claude not run
   cp "$GOAL_MD" "$T/goal.keep"; grep -v '^/goal CLEARWATER:' "$T/goal.keep" >"$GOAL_MD"
@@ -1375,9 +1377,10 @@ elif [ "$SEAT" = ctl ]; then
   if [ "$PREV_SENT" -gt 0 ] 2>/dev/null; then since="$(date -d "@$PREV_SENT" '+%Y-%m-%d %-I:%M %p')"; else since="24 hours ago"; fi
   PROMPT="SWEEP $stamp tick=$n status_age=$age approvals_new=$new events_new=$EV_NEW"$'\n'"First act: read pending wm-decide rows and approval-check.sh --since \"$since\"; end by piping FLEET STATUS into fleet-status-write.sh."
 else
-  # the seat's /goal line, verbatim from goal.md after a ff-only pull (the /goal stop hook does not run under `claude -p`)
+  # the seat's /goal line, verbatim from goal.md (the /goal stop hook does not run under `claude -p`)
+  # (A1296 G11) no git command in the Notes vault: the memory-sync unit is the one git writer of
+  # ~/Notes and keeps goal.md current (10 min timer); a pull here was a second, unlocked writer.
   pull_note=""
-  GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$(dirname "$GOAL_FILE")" pull --ff-only -q </dev/null >&2 || pull_note="goal.md pull FAILED, local copy: "
   goal_line="$(grep -m1 -E -- "$GOAL_RE" "$GOAL_FILE" 2>/dev/null)"
   if [ -z "$goal_line" ]; then
     echo "ALARM $SEAT no /goal line matching '$GOAL_RE' in $GOAL_FILE, refusing to tick without the goal" >&2
