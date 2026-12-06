@@ -340,6 +340,18 @@ git -C "$seed" add wiki/log.md
 git -C "$seed" commit --quiet -m seed
 git -C "$seed" push --quiet -u origin main >/dev/null 2>&1
 
+# git shim: records every git argv the hook runs (SHIM_LOG) and execs the real git, so the cases
+# can observe which pull/fetch command was attempted, independently of the hook's own log lines.
+real_git="$(command -v git)"
+shim_dir="$sync_tmp/shim"
+mkdir -p "$shim_dir"
+cat > "$shim_dir/git" <<SHIMEOF
+#!/bin/sh
+[ -n "\$SHIM_LOG" ] && printf '%s\\n' "\$*" >> "\$SHIM_LOG"
+exec "$real_git" "\$@"
+SHIMEOF
+chmod +x "$shim_dir/git"
+
 # ---- Case 19: clone-if-absent -----------------------------------------------
 vault19="$sync_tmp/vault19"
 sync_log19="$sync_tmp/sync19.log"
@@ -386,7 +398,8 @@ git -C "$seed" push --quiet >/dev/null 2>&1
 
 head21_before="$(git -C "$vault21" rev-parse HEAD)"
 sync_log21="$sync_tmp/sync21.log"
-out="$(SUMMA_VAULT="$vault21" SYNC_LOG="$sync_log21" bash "$SYNC")"
+shim21="$sync_tmp/shim21.log"
+out="$(PATH="$shim_dir:$PATH" SHIM_LOG="$shim21" SUMMA_VAULT="$vault21" SYNC_LOG="$sync_log21" bash "$SYNC")"
 rc21=$?
 head21_after="$(git -C "$vault21" rev-parse HEAD)"
 if [ -z "$out" ] && [ "$rc21" -eq 0 ] && [ -f "$vault21/scratch-untracked.txt" ] \
@@ -399,11 +412,13 @@ else
     fail "case21_vault_sync_diverged_ff_only_no_rebase"
 fi
 
-# ---- Case 21c: failing control — the pre-G5 contract (rebase on diverge) must NOT hold on the patched hook --
-if [ -f "$vault21/wiki/case21-remote.md" ] && grep -q ' pull ok$' "$sync_log21"; then
-    fail "case21c_old_contract_control (the old rebase-on-diverge assertion passed: control is not failing)"
-else
+# ---- Case 21c: control on the command line, not the outcome — the hook pulled with --ff-only and never with a
+#      rebase/autostash/merge flag (the pre-G5 command), read from the git shim record ----
+if grep -Eq '(^| )pull( .*)? --ff-only( |$)' "$shim21" \
+    && ! grep -Eq '(^| )pull( |$).*(--rebase|--autostash|--no-rebase|--no-ff|--no-edit)' "$shim21"; then
     ok
+else
+    fail "case21c_pull_command_is_ff_only_no_rebase_flags"
 fi
 
 # ---- Case 22: origin but no upstream -> logs skip no-upstream, no pull, no fetch (A1296 r4 G5) --
@@ -419,7 +434,8 @@ git -C "$vault22" commit --quiet -m x
 
 sync_log22="$sync_tmp/sync22.log"
 t0=$(date +%s)
-out="$(timeout 50 env SUMMA_VAULT="$vault22" SYNC_LOG="$sync_log22" bash "$SYNC")"
+shim22="$sync_tmp/shim22.log"
+out="$(timeout 50 env PATH="$shim_dir:$PATH" SHIM_LOG="$shim22" SUMMA_VAULT="$vault22" SYNC_LOG="$sync_log22" bash "$SYNC")"
 rc=$?
 t1=$(date +%s)
 elapsed=$((t1 - t0))
@@ -431,11 +447,11 @@ else
     fail "case22_vault_sync_no_upstream_skips (rc=$rc elapsed=${elapsed}s)"
 fi
 
-# ---- Case 22c: failing control — the pre-G5 contract (pull attempted with no upstream) must NOT hold --
-if grep -q ' pull fail ' "$sync_log22"; then
-    fail "case22c_old_contract_control (the old pull-attempted assertion passed: control is not failing)"
-else
+# ---- Case 22c: control on the command line — the shim saw no pull and no fetch for the no-upstream vault ----
+if [ -s "$shim22" ] && ! grep -Eq '(^| )(pull|fetch)( |$)' "$shim22"; then
     ok
+else
+    fail "case22c_no_pull_or_fetch_command_without_upstream"
 fi
 
 # ---- Case 23: remote unreachable WITH an upstream -> logs pull fail, exits 0, within timeout --
@@ -453,12 +469,17 @@ git -C "$vault23" config branch.main.remote origin
 git -C "$vault23" config branch.main.merge refs/heads/main
 
 sync_log23="$sync_tmp/sync23.log"
+shim23="$sync_tmp/shim23.log"
 t0=$(date +%s)
-out="$(timeout 50 env SUMMA_VAULT="$vault23" SYNC_LOG="$sync_log23" bash "$SYNC")"
+out="$(timeout 60 env PATH="$shim_dir:$PATH" SHIM_LOG="$shim23" SUMMA_VAULT="$vault23" SYNC_LOG="$sync_log23" bash "$SYNC")"
 rc=$?
 t1=$(date +%s)
 elapsed=$((t1 - t0))
-if [ -z "$out" ] && [ "$rc" -eq 0 ] && [ "$elapsed" -lt 50 ] && grep -q ' pull fail ' "$sync_log23"; then
+# a real attempt: the shim saw 'pull --ff-only', the log carries git's connection error (not the generic
+# 'unknown error' of an empty stderr), and the hook returned well inside its own 45 s timeout
+if [ -z "$out" ] && [ "$rc" -eq 0 ] && [ "$elapsed" -lt 10 ] \
+    && grep -Eq '(^| )pull( .*)? --ff-only( |$)' "$shim23" \
+    && grep -Eq ' pull fail .*(unable to access|Failed to connect|Could not resolve|Connection refused)' "$sync_log23"; then
     ok
 else
     fail "case23_vault_sync_remote_unreachable_with_upstream (rc=$rc elapsed=${elapsed}s)"
