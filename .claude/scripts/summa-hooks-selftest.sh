@@ -370,7 +370,7 @@ else
     fail "case20_vault_sync_pull_preserves_untracked"
 fi
 
-# ---- Case 21: diverged local commit — autostash + rebase succeeds --------
+# ---- Case 21: diverged local commit — ff-only: no rebase, local HEAD unchanged (A1296 G5) --
 vault21="$sync_tmp/vault21"
 git clone --quiet "$bare" "$vault21" >/dev/null 2>&1
 git -C "$vault21" config user.email test@test.com
@@ -384,21 +384,32 @@ git -C "$seed" add wiki/case21-remote.md
 git -C "$seed" commit --quiet -m "case21 remote update"
 git -C "$seed" push --quiet >/dev/null 2>&1
 
+head21_before="$(git -C "$vault21" rev-parse HEAD)"
 sync_log21="$sync_tmp/sync21.log"
 out="$(SUMMA_VAULT="$vault21" SYNC_LOG="$sync_log21" bash "$SYNC")"
-if [ -z "$out" ] && [ -f "$vault21/scratch-untracked.txt" ] \
-    && [ -f "$vault21/wiki/case21-local.md" ] && [ -f "$vault21/wiki/case21-remote.md" ] \
-    && git -C "$vault21" log --oneline | grep -q "case21 local divergent commit" \
-    && grep -q ' pull ok$' "$sync_log21"; then
+rc21=$?
+head21_after="$(git -C "$vault21" rev-parse HEAD)"
+if [ -z "$out" ] && [ "$rc21" -eq 0 ] && [ -f "$vault21/scratch-untracked.txt" ] \
+    && [ -f "$vault21/wiki/case21-local.md" ] && [ ! -e "$vault21/wiki/case21-remote.md" ] \
+    && [ "$head21_before" = "$head21_after" ] \
+    && [ ! -d "$vault21/.git/rebase-merge" ] && [ ! -d "$vault21/.git/rebase-apply" ] \
+    && grep -Eqi ' pull fail .*(fast-forward|diverging)' "$sync_log21" && ! grep -q ' pull ok$' "$sync_log21"; then
     ok
 else
-    fail "case21_vault_sync_diverged_rebase_succeeds"
+    fail "case21_vault_sync_diverged_ff_only_no_rebase"
 fi
 
-# ---- Case 22: remote unreachable -> logs fail, exits 0, within timeout ----
+# ---- Case 21c: failing control — the pre-G5 contract (rebase on diverge) must NOT hold on the patched hook --
+if [ -f "$vault21/wiki/case21-remote.md" ] && grep -q ' pull ok$' "$sync_log21"; then
+    fail "case21c_old_contract_control (the old rebase-on-diverge assertion passed: control is not failing)"
+else
+    ok
+fi
+
+# ---- Case 22: origin but no upstream -> logs skip no-upstream, no pull, no fetch (A1296 r4 G5) --
 vault22="$sync_tmp/vault22"
 mkdir -p "$vault22/wiki"
-git init --quiet "$vault22" >/dev/null 2>&1
+git init --quiet -b main "$vault22" >/dev/null 2>&1
 git -C "$vault22" config user.email test@test.com
 git -C "$vault22" config user.name Test
 git -C "$vault22" remote add origin "https://127.0.0.1:1/no-such-repo.git"
@@ -412,10 +423,45 @@ out="$(timeout 50 env SUMMA_VAULT="$vault22" SYNC_LOG="$sync_log22" bash "$SYNC"
 rc=$?
 t1=$(date +%s)
 elapsed=$((t1 - t0))
-if [ -z "$out" ] && [ "$rc" -eq 0 ] && [ "$elapsed" -lt 50 ] && grep -q ' pull fail ' "$sync_log22"; then
+if [ -z "$out" ] && [ "$rc" -eq 0 ] && [ "$elapsed" -lt 50 ] \
+    && grep -q ' skip no-upstream$' "$sync_log22" && ! grep -q ' pull ' "$sync_log22" \
+    && [ ! -e "$vault22/.git/FETCH_HEAD" ]; then
     ok
 else
-    fail "case22_vault_sync_remote_unreachable (rc=$rc elapsed=${elapsed}s)"
+    fail "case22_vault_sync_no_upstream_skips (rc=$rc elapsed=${elapsed}s)"
+fi
+
+# ---- Case 22c: failing control — the pre-G5 contract (pull attempted with no upstream) must NOT hold --
+if grep -q ' pull fail ' "$sync_log22"; then
+    fail "case22c_old_contract_control (the old pull-attempted assertion passed: control is not failing)"
+else
+    ok
+fi
+
+# ---- Case 23: remote unreachable WITH an upstream -> logs pull fail, exits 0, within timeout --
+vault23="$sync_tmp/vault23"
+mkdir -p "$vault23/wiki"
+git init --quiet -b main "$vault23" >/dev/null 2>&1
+git -C "$vault23" config user.email test@test.com
+git -C "$vault23" config user.name Test
+git -C "$vault23" remote add origin "https://127.0.0.1:1/no-such-repo.git"
+echo x > "$vault23/wiki/log.md"
+git -C "$vault23" add wiki/log.md
+git -C "$vault23" commit --quiet -m x
+git -C "$vault23" update-ref refs/remotes/origin/main HEAD
+git -C "$vault23" config branch.main.remote origin
+git -C "$vault23" config branch.main.merge refs/heads/main
+
+sync_log23="$sync_tmp/sync23.log"
+t0=$(date +%s)
+out="$(timeout 50 env SUMMA_VAULT="$vault23" SYNC_LOG="$sync_log23" bash "$SYNC")"
+rc=$?
+t1=$(date +%s)
+elapsed=$((t1 - t0))
+if [ -z "$out" ] && [ "$rc" -eq 0 ] && [ "$elapsed" -lt 50 ] && grep -q ' pull fail ' "$sync_log23"; then
+    ok
+else
+    fail "case23_vault_sync_remote_unreachable_with_upstream (rc=$rc elapsed=${elapsed}s)"
 fi
 
 echo "$OK ok, $FAIL FAIL"
