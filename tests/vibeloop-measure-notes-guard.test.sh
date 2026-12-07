@@ -35,7 +35,8 @@
 #    a private env (env -u / VAR=) per command.
 #  - a submodule whose work tree is redirected into the vault (core.worktree) is refused by identity, but git 2.53 did not write through
 #    that redirect in the stubbed recursive pull, so that case is guard-side only.
-#  - read-only file symlinks into the vault under .git/info, .git/hooks, config and description are allowed (git only reads them);
+#  - read-only file symlinks into the vault under .git/info/exclude, info/attributes, hooks/<name> and description are allowed (git never writes
+#    them in these verbs; config is NOT: git writes it through a symlink, verified);
 #    a file symlink anywhere else in the metadata (logs, refs, objects, FETCH_HEAD ...) and any directory symlink is refused.
 #  - the symlink closure covers the git dirs (+ submodule and push-destination git dirs) and the build/evidence/work dirs,
 #    not the whole work trees: a symlink to the vault elsewhere in a work tree is a reference, not a write route.
@@ -200,6 +201,11 @@ c_logsinfo() { c_logsbr info/review; }
 c_logshooks(){ c_logsbr hooks/review; }
 c_relsyn()   { probe_ok; touch "$H/.config/vibeloop/harness-verified"; mkdir -p "$H/Notes/rs"; ln -s "$H/Notes/rs" "$H/repos/synthorg/rel-evd"; ENVARGS=(VIBELOOP_WORK_EVD="rel-evd"); XC=("$H/Notes/rs"); }  # the link sits at an ACTUAL write location (cd $SYN)
 
+c_cfglink()  { local P="$H/Documents/PRDs"; pushcfg; git init -q --bare "$H/o.git"; git -C "$P" remote add origin "$H/o.git"; git -C "$P" config push.autoSetupRemote true; git -C "$P" config branch.review.remote ""; git -C "$P" config --unset branch.review.remote
+  mv "$P/.git/config" "$H/Notes/cfg"; ln -s "$H/Notes/cfg" "$P/.git/config"; XP=("$H/Notes/cfg"); }  # the script's push installs the upstream settings, git writes them THROUGH the symlink
+c_pushshort(){ pushcfg; ln -s "$H/Notes" "$H/short.git"; git -C "$H/Documents/PRDs" remote add origin "$H/short"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }  # `short` does not exist; git pushes to short.git
+c_pushshortf(){ pushcfg; ln -s "$H/Notes" "$H/short.git"; git -C "$H/Documents/PRDs" remote add origin "file://$H/short"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -230,7 +236,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -349,6 +355,16 @@ ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep 
 # --- relative WORK_EVD: only the base directories its writes use ---
 setup_home okrel2; probe_ok; touch "$H/.config/vibeloop/harness-verified"; mkdir -p "$H/Notes/cr"; ln -s "$H/Notes/cr" "$H/wintermute/mcphost/rel-evd"; ENVARGS=(VIBELOOP_WORK_EVD="rel-evd"); b="$(snap "$H/Notes")"; run "$REAL"
 ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ -d '$H/work/rel-evd' ] && [ -d '$H/repos/synthorg/rel-evd' ]" "relative WORK_EVD with CRATE/rel-evd merely referencing the vault (CRATE is not a base of WORK_EVD writes): not refused, vault untouched"
+
+# --- success controls for round 9 ---
+setup_home okshort; pushcfg; git init -q --bare "$H/realsafe.git"; ln -s "$H/realsafe.git" "$H/short.git"; git -C "$H/Documents/PRDs" remote add origin "$H/short"; git -C "$H/Documents/PRDs" config branch.review.remote origin; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/realsafe.git' rev-parse -q --verify refs/heads/review >/dev/null" "push path without .git whose short.git is a safe repo: not refused, the push lands there (git's suffix lookup), vault untouched"
+setup_home okcfg; P="$H/Documents/PRDs"; pushcfg; git init -q --bare "$H/o.git"; git -C "$P" remote add origin "$H/o.git"; git -C "$P" config push.autoSetupRemote true; mkdir -p "$H/cfgsafe"; mv "$P/.git/config" "$H/cfgsafe/config"; ln -s "$H/cfgsafe/config" "$P/.git/config"; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'branch \"review\"' '$H/cfgsafe/config'" "config symlinked to a safe external file: not refused, git writes the upstream settings there, vault untouched"
+setup_home okdestsub; P="$H/Documents/PRDs"; pushcfg; mkrepo "$H/destrepo"; git -C "$H/destrepo" -c protocol.file.allow=always submodule add -q "$H/Notes" subv 2>/dev/null; git -C "$H/destrepo" commit -q -m sub
+mv "$H/destrepo/.git/modules/subv" "$H/Notes/subgit2"; printf 'gitdir: %s\n' "$H/Notes/subgit2" > "$H/destrepo/subv/.git"; git config -f "$H/Notes/subgit2/config" core.worktree "$H/destrepo/subv"
+git -C "$P" remote add origin "$H/destrepo"; git -C "$P" config branch.review.remote origin; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/destrepo' rev-parse -q --verify refs/heads/review >/dev/null" "safe push destination whose submodule gitdir is in the vault: not refused (a push cannot write its submodules), push lands, vault untouched"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]

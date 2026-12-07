@@ -218,9 +218,10 @@ _nv_hitid() { local i; [ -n "$1" ] || return 1; for i in "${_nv_ids[@]}"; do [ "
 _nv_nice=(); command -v ionice >/dev/null 2>&1 && _nv_nice+=(ionice -c3); command -v nice >/dev/null 2>&1 && _nv_nice+=(nice -n19)
 _nv_seen=(); _nv_walked=(); _nv_subseen=(); _nv_pr=0
 _nv_exempt() { # $1=symlink path $2=git-dir root (resolved): a read-only file reference git never writes, matched ONLY on the path
-  # relative to that root, anchored: config, description, info/exclude, info/attributes, hooks/<one name>. Never anything under logs/ refs/
-  # objects/ modules/ worktrees/, nor index, HEAD, packed-refs, FETCH_HEAD ... (those are written, even through a symlink).
-  case "${1#"$2"/}" in config|description|info/exclude|info/attributes|hooks/?*) case "${1#"$2"/}" in hooks/*/*) return 1;; esac; return 0;; esac; return 1
+  # relative to that root, anchored: description, info/exclude, info/attributes, hooks/<one name> (git never writes these in the verbs this
+  # script runs). NOT config/config.worktree (push.autoSetupRemote, remote/branch setup and gc write them, through a symlink, to its
+  # target: observed on git 2.53), nor anything under logs/ refs/ objects/ modules/ worktrees/, nor index, HEAD, packed-refs, FETCH_HEAD.
+  case "${1#"$2"/}" in description|info/exclude|info/attributes|hooks/?*) case "${1#"$2"/}" in hooks/*/*) return 1;; esac; return 0;; esac; return 1
 }
 _nv_close() { # $1=label $2=dir [$3=meta]: symlink CLOSURE. Scan the dir for symlinks (any depth); each must not resolve into a vault, and
   # each directory symlink is itself followed (visited set on dev:inode, 400-dir bound). Any scan error/timeout/bound refuses.
@@ -242,7 +243,7 @@ _nv_close() { # $1=label $2=dir [$3=meta]: symlink CLOSURE. Scan the dir for sym
     done
   done
 }
-_nv_gitclose() { # $1=label $2=repo/work-tree dir [$3=depth] [$4=v]: git dir + common dir (symlink closure), the WORK TREE identity, and recursively
+_nv_gitclose() { # $1=label $2=repo/work-tree dir [$3=depth] [$4=v] [$5=nosub]: git dir + common dir (symlink closure), the WORK TREE identity, and recursively
   # (depth<=8, visited set) every populated submodule: its git dirs, work tree and, when the script pushes recursively, its push destination
   local sub top gd cd2 p depth="${3:-0}" id md="${4:-}" base gx=_nv_g
   [ "$md" = v ] && gx=_nv_gv
@@ -250,6 +251,7 @@ _nv_gitclose() { # $1=label $2=repo/work-tree dir [$3=depth] [$4=v]: git dir + c
   [ -n "$top" ] && { _nv_hit "$top" && _nv_refuse "$1 (work tree)"; _nv_hitid "$top" && _nv_refuse "$1 (work tree)"; }
   for p in "$gd" "$cd2"; do [ -n "$p" ] && { _nv_hit "$p" && _nv_refuse "$1 (git metadata)"; _nv_hitid "$p" && _nv_refuse "$1 (git metadata)"; _nv_close "$1 git dir" "$p" meta; }; done
   [ -n "$top" ] || return 0
+  [ "${5:-}" = nosub ] && return 0   # a push destination: pushes cannot write its submodules, only its own metadata matters
   [ "$depth" -ge 8 ] && _nv_refuse "$1 (submodule nesting deeper than 8; unverified)"
   base="$top"; [ "$depth" -gt 0 ] && base="$2"
   while IFS= read -r -d '' sub; do   # gitlinks (mode 160000)
@@ -318,10 +320,14 @@ _nv_pushdest() { # $1=label $2=repo dir [$3=v]: the destination of the plain `gi
     esac
     [ "$u" != "${u%%:*}" ] && case "${u%%:*}" in */*) ;; *) continue;; esac                  # scp-style host:path
     case "$u" in /*) ;; *) u="$top/$u";; esac
-    u="$(_nv_rp "$u")"; _nv_hit "$u" && _nv_refuse "$lbl"
-    _nv_meta "$u" v; for k in "$_nv_gd" "$_nv_cd"; do [ -n "$k" ] && _nv_hit "$k" && _nv_refuse "$lbl"; done
-    _nv_hitid "$_nv_gd" && _nv_refuse "$lbl"; _nv_hitid "$_nv_cd" && _nv_refuse "$lbl"
-    [ -n "$_nv_gd" ] && { k="$_nv_pr"; _nv_pr=0; _nv_gitclose "$lbl" "$u" 1 v; _nv_pr="$k"; }   # the push writes objects/refs/logs there: close over THAT metadata (a push does not recurse into the destination's submodules)
+    # git's local lookup (enter_repo): P/.git, P, P.git/.git, P.git -> check the path AND the path with a .git suffix
+    for k in "$u" "$u.git"; do
+      k="$(_nv_rp "$k")"; _nv_hit "$k" && _nv_refuse "$lbl"
+      [ -d "$k" ] || continue
+      _nv_meta "$k" v; for _nv_x in "$_nv_gd" "$_nv_cd"; do [ -n "$_nv_x" ] && _nv_hit "$_nv_x" && _nv_refuse "$lbl"; done
+      _nv_hitid "$_nv_gd" && _nv_refuse "$lbl"; _nv_hitid "$_nv_cd" && _nv_refuse "$lbl"
+      [ -n "$_nv_gd" ] && _nv_gitclose "$lbl" "$k" 1 v nosub   # the push writes objects/refs/logs there: close over THAT metadata only
+    done
   done
 }
 if [ "${#_nv_roots[@]}" -gt 0 ]; then
