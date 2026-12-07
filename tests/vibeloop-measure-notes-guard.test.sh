@@ -22,6 +22,9 @@
 #    only the push destination of PRD_DIR is. The script always pushes PRD_DIR, so no skip condition exists.
 #  - symlink scan is bounded to 60s per tree and refuses an unverified tree on timeout (fail closed).
 #  - trace2 config targets cannot be neutralised with -c; probes use env GIT_TRACE2*=0, real runs keep their env.
+#  - local push destinations (observed on git 2.53 with real pushes): ~ and ~user are expanded for plain paths only (HOME of the process, else
+#    passwd); file://~, /~ and host:~ are not; git uses P when it is a repository (bare or with .git), else P.git, and never creates a missing
+#    one. The guard encodes exactly that; ~user for a real passwd user is not exercised (cannot point a passwd entry at a scratch vault).
 #  - url rewriting: verified on git 2.53 (real pushes in a scratch repo): pushInsteadOf on the original URL is final, else insteadOf on the
 #    original URL; a result is never rewritten again, so the guard models exactly one rewrite and a stage:-style chain cannot reach a vault.
 #  - trace2 targets: git reads them at startup from system+global config only (unconditional includes followed, includeIf
@@ -206,6 +209,9 @@ c_cfglink()  { local P="$H/Documents/PRDs"; pushcfg; git init -q --bare "$H/o.gi
 c_pushshort(){ pushcfg; ln -s "$H/Notes" "$H/short.git"; git -C "$H/Documents/PRDs" remote add origin "$H/short"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }  # `short` does not exist; git pushes to short.git
 c_pushshortf(){ pushcfg; ln -s "$H/Notes" "$H/short.git"; git -C "$H/Documents/PRDs" remote add origin "file://$H/short"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
 
+c_pushtilde(){ pushcfg; git -C "$H/Documents/PRDs" remote add origin '~/Notes'; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }  # git expands ~ with HOME of the push process (the scratch home)
+c_pushsymp() { pushcfg; ln -s "$H/Notes" "$H/lnk"; git -C "$H/Documents/PRDs" remote add origin "$H/lnk"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }  # P itself is a symlink to the vault
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -236,7 +242,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -365,6 +371,17 @@ setup_home okdestsub; P="$H/Documents/PRDs"; pushcfg; mkrepo "$H/destrepo"; git 
 mv "$H/destrepo/.git/modules/subv" "$H/Notes/subgit2"; printf 'gitdir: %s\n' "$H/Notes/subgit2" > "$H/destrepo/subv/.git"; git config -f "$H/Notes/subgit2/config" core.worktree "$H/destrepo/subv"
 git -C "$P" remote add origin "$H/destrepo"; git -C "$P" config branch.review.remote origin; b="$(snap "$H/Notes")"; run "$REAL"
 ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/destrepo' rev-parse -q --verify refs/heads/review >/dev/null" "safe push destination whose submodule gitdir is in the vault: not refused (a push cannot write its submodules), push lands, vault untouched"
+
+# --- round 10: tilde expansion and git's destination selection order (observed on git 2.53, see PR body) ---
+setup_home oktilde; pushcfg; git init -q --bare "$H/other.git"; git -C "$H/Documents/PRDs" remote add origin '~/other'; git -C "$H/Documents/PRDs" config branch.review.remote origin; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/other.git' rev-parse -q --verify refs/heads/review >/dev/null" "push url ~/other: expanded like git (to HOME/other, via other.git), not refused, push lands there, vault untouched"
+for run_as in REAL MUT; do setup_home "oklit-$run_as"; pushcfg; git -C "$H/Documents/PRDs" remote add origin "file://~/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ]" "file://~/Notes ($run_as): git does not expand a ~ after file://, so nothing reaches the vault and the guard does not refuse"; done
+setup_home oktildeu; pushcfg; git -C "$H/Documents/PRDs" remote add origin '~nosuchuser_a1296/Notes'; git -C "$H/Documents/PRDs" config branch.review.remote origin; run "$REAL"; ok "! grep -q REFUSED '$T/err'" "~user that does not exist is not expanded (git fails the push), not refused"
+setup_home okorder; pushcfg; git init -q --bare "$H/pbare"; ln -s "$H/Notes" "$H/pbare.git"; git -C "$H/Documents/PRDs" remote add origin "$H/pbare"; git -C "$H/Documents/PRDs" config branch.review.remote origin; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/pbare' rev-parse -q --verify refs/heads/review >/dev/null" "safe repository P with an UNUSED P.git symlink to the vault: git selects P, so not refused, the push lands in P, vault untouched"
+setup_home okorder2; pushcfg; mkrepo "$H/pnb"; ln -s "$H/Notes" "$H/pnb.git"; git -C "$H/Documents/PRDs" remote add origin "$H/pnb"; git -C "$H/Documents/PRDs" config branch.review.remote origin; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/pnb' rev-parse -q --verify refs/heads/review >/dev/null" "safe non-bare P with an unused P.git symlink to the vault: not refused, the push lands in P/.git"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]

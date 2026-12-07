@@ -319,15 +319,19 @@ _nv_pushdest() { # $1=label $2=repo dir [$3=v]: the destination of the plain `gi
       *://*) continue;;                                                                      # network URL
     esac
     [ "$u" != "${u%%:*}" ] && case "${u%%:*}" in */*) ;; *) continue;; esac                  # scp-style host:path
+    case "$u" in   # a leading ~ / ~user is expanded by git's local receive-pack (HOME of this process, else the passwd entry); file://~ and /~ are NOT
+      "~"|"~/"*) u="$HOME${u#\~}";;
+      "~"*) k="${u#\~}"; k="${k%%/*}"; r="$(getent passwd "$k" 2>/dev/null | cut -d: -f6)"; [ -n "$r" ] && u="$r${u#\~"$k"}";;
+    esac
     case "$u" in /*) ;; *) u="$top/$u";; esac
-    # git's local lookup (enter_repo): P/.git, P, P.git/.git, P.git -> check the path AND the path with a .git suffix
-    for k in "$u" "$u.git"; do
-      k="$(_nv_rp "$k")"; _nv_hit "$k" && _nv_refuse "$lbl"
-      [ -d "$k" ] || continue
-      _nv_meta "$k" v; for _nv_x in "$_nv_gd" "$_nv_cd"; do [ -n "$_nv_x" ] && _nv_hit "$_nv_x" && _nv_refuse "$lbl"; done
-      _nv_hitid "$_nv_gd" && _nv_refuse "$lbl"; _nv_hitid "$_nv_cd" && _nv_refuse "$lbl"
-      [ -n "$_nv_gd" ] && _nv_gitclose "$lbl" "$k" 1 v nosub   # the push writes objects/refs/logs there: close over THAT metadata only
-    done
+    # git's local lookup (observed on git 2.53): P is used when it is a repository (bare, or with .git); only otherwise P.git; a missing
+    # P with no P.git repository is never created. Check exactly the repository git would select.
+    _nv_isrepo() { [ -d "$1" ] && { [ -e "$1/.git" ] || { [ -f "$1/HEAD" ] && [ -d "$1/objects" ] && [ -d "$1/refs" ]; }; }; }
+    if _nv_isrepo "$u"; then k="$u"; elif _nv_isrepo "$u.git"; then k="$u.git"; else continue; fi
+    k="$(_nv_rp "$k")"; _nv_hit "$k" && _nv_refuse "$lbl"
+    _nv_meta "$k" v; for _nv_x in "$_nv_gd" "$_nv_cd"; do [ -n "$_nv_x" ] && _nv_hit "$_nv_x" && _nv_refuse "$lbl"; done
+    _nv_hitid "$_nv_gd" && _nv_refuse "$lbl"; _nv_hitid "$_nv_cd" && _nv_refuse "$lbl"
+    [ -n "$_nv_gd" ] && _nv_gitclose "$lbl" "$k" 1 v nosub   # the push writes objects/refs/logs there: close over THAT metadata only
   done
 }
 if [ "${#_nv_roots[@]}" -gt 0 ]; then
