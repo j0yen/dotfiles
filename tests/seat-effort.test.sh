@@ -12,9 +12,22 @@ for f in settings.json ctl-settings.json; do
 done
 A="$HOME/.claude/settings.local.json"
 if [ -f "$A" ]; then [ "$(jq -r '.env.CLAUDE_CODE_EFFORT_LEVEL // "unset"' "$A")" = unset ]; ok "aide settings.local.json effort untouched" $?; else echo "skip - no $A"; fi
-# 3d7f6fd (A1300 model/effort rollout, E1) replaced "seat-tick.sh argv carries no --effort": rb/r7 ticks now pass --effort read from seat-model-hold.json
-# through seat_hold_effort (tests/seat-model-rollout.test.sh E1). Kept here: that is the only --effort in seat-tick.sh, scoped to rb|r7, never a hard-coded level.
-ef="$(grep -n -- '--effort' "$here/.local/bin/seat-tick.sh")"
-[ -n "$ef" ] && ! grep -v 'rb|r7) _ef="$(seat_hold_effort "$ROLE")"' <<<"$ef" | grep -q . && ! grep -qE -- '--effort[ "]+(low|medium|high|xhigh|max)' <<<"$ef"
-ok "seat-tick.sh --effort comes only from seat_hold_effort for rb|r7 (no hard-coded level, ctl tick unchanged)" $?
+# A1300 E1 (behavioral): the --effort that seat-tick.sh emits follows the hold file through seat_hold_effort. Extract the real argv line,
+# source the real seat-lean.sh helper, and feed distinct hold values: each value must reach --effort; an absent row and a non-rb/r7 role emit none.
+TICK="$here/.local/bin/seat-tick.sh"; LEAN="$here/.local/bin/seat-lean.sh"
+line=$(grep -m1 '^EF_ARGV=()' "$TICK")
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+emit() { # $1 = hold json, $2 = role, $3 = line text -> prints the EF_ARGV words
+  printf '%s' "$1" > "$T/hold.json"
+  SEAT_MODEL_HOLD="$T/hold.json" bash -c '. "$1"; ROLE=$2; eval "$3"; echo "${EF_ARGV[*]:-}"' _ "$LEAN" "$2" "$3"; }
+[ -n "$line" ]; ok "seat-tick.sh has the EF_ARGV line" $?
+H='{"rb":{"effort":"xhigh"},"r7":{"effort":"medium"},"ctl":{"effort":"max"}}'
+[ "$(emit "$H" rb "$line")" = "--effort xhigh" ]; ok "rb: hold value xhigh reaches --effort" $?
+[ "$(emit "$H" r7 "$line")" = "--effort medium" ]; ok "r7: hold value medium reaches --effort" $?
+[ "$(emit '{"rb":{"effort":"high"}}' rb "$line")" = "--effort high" ]; ok "rb: a different hold value (high) follows" $?
+[ -z "$(emit '{"r7":{"effort":"medium"}}' rb "$line")" ]; ok "rb with no hold row emits no --effort" $?
+[ -z "$(emit "$H" ctl "$line")" ]; ok "non-rb/r7 role emits no --effort" $?
+mut=${line//_ef=\"\$(seat_hold_effort \"\$ROLE\")\"/_ef=max}
+[ "$mut" != "$line" ]; ok "mutation applied (seat_hold_effort replaced by _ef=max)" $?
+[ "$(emit "$H" rb "$mut")" != "--effort xhigh" ]; ok "mutation _ef=max is detected (rb no longer follows the hold value)" $?
 exit $fail
