@@ -86,17 +86,18 @@ WORK="${EXPLOREFIRST_WORK:-}"
 # inside the vault, a trace target that is effective, or the pull/push
 # destination (and that local destination repo's metadata) git itself would
 # select. The guard decides BEFORE any write (no mkdir/mktemp/log line); its
-# own git probes run read-only with the SAME git config as the real operation,
+# own git probes run read-only with the SAME git config and object/index
+# environment as the real operation (refused only if those resolve into the vault),
 # with GIT_TRACE*/GIT_CONFIG cleared and GIT_TRACE2*=0 for the probes only.
 # Refusal goes to stderr only (64 = vault route, 78 = guard could not decide).
 # A host with no vault passes. The real operation keeps its environment
-# (GIT_CONFIG_*, GIT_TRACE*); only repository-redirecting GIT_DIR/GIT_WORK_TREE
-# and kin are unset so `git -C <target>` operates on the target.
+# (GIT_CONFIG_*, GIT_TRACE*, GIT_OBJECT_DIRECTORY, ...); only GIT_DIR, GIT_WORK_TREE
+# and GIT_COMMON_DIR are unset so `git -C <target>` operates on the target.
 # Accepted limits: bind mounts of a vault subtree, hardlinked output files,
-# check-versus-use races, SYN (executed, not written), nested (depth > 1)
-# submodules, system/global config files that name a vault target other than
+# check-versus-use races, SYN (executed, not written), submodules nested deeper
+# than 8 levels (refused), system/global config files that name a vault target other than
 # trace2, git hooks, and symlink closure beyond 200 distinct directories.
-for _gv in $(compgen -e | grep -E '^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX)$'); do unset "$_gv"; done
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR   # only the variables that re-point `git -C <target>`; object/index vars are checked below, not removed
 _nnice=(); command -v ionice >/dev/null 2>&1 && _nnice+=(ionice -c3); command -v nice >/dev/null 2>&1 && _nnice+=(nice -n19)
 _nenv=(-u GIT_CONFIG)   # probes only: GIT_CONFIG affects `git config`; tracing must not write
 for _gv in $(compgen -e | grep -E '^GIT_TRACE'); do _nenv+=(-u "$_gv"); done
@@ -175,8 +176,9 @@ nv_remote_urls() { # $1=repo $2=name-or-url $3=push(1/0): the URLs git would use
     else _g -C "$1" remote get-url "$2" 2>/dev/null; fi                              # fetch uses the first URL only
   else nv_rewrite "$1" "$2" "$3"; fi
 }
+_nsd=0; _nseen=" "
 notes_repo_guard() { # $1=name $2=dir $3=check-remotes(1/0): git identity of the target
-  local a vr x vgc gc gd cur pullr pushr nrem u t
+  local a vr x vgc gc gd cur pullr pushr nrem u t id
   a="$(realpath -m -- "$2" 2>/dev/null)" || return 0
   while [ ! -d "$a" ] && [ "$a" != / ]; do a="$(dirname "$a")"; done
   gc="$(_ngit "$a" --git-common-dir)"; gd="$(_ngit "$a" --git-dir)"
@@ -197,13 +199,17 @@ notes_repo_guard() { # $1=name $2=dir $3=check-remotes(1/0): git identity of the
     case "$t" in trace2.normaltarget) [ -n "${GIT_TRACE2:-}" ] && continue ;; trace2.eventtarget) [ -n "${GIT_TRACE2_EVENT:-}" ] && continue ;; trace2.perftarget) [ -n "${GIT_TRACE2_PERF:-}" ] && continue ;; esac
     notes_path_guard "$1 $t" "$u"
   done < <(_g -C "$a" config -z --get-regexp '^trace2\.(normal|event|perf)target$' 2>/dev/null)
-  if [ "${3:-0}" = 1 ]; then   # submodule gitdirs the pull may fetch into
+  if [ "${3:-0}" != 0 ]; then   # submodule gitdirs the pull may fetch into: recursive, depth <= 8, visited by common-dir identity
     local top rec sm
     top="$(_ngit "$a" --show-toplevel)"
+    id="$(_nid "$gc")"
+    case "$_nseen" in *" $id "*) top="" ;; esac; _nseen="$_nseen$id "
     if [ -n "$top" ]; then
+      _nsd=$((_nsd+1)); [ "$_nsd" -le 8 ] || nv_indeterminate "$1 submodule depth"
       while IFS= read -r -d '' rec; do
-        case "$rec" in 160000*) sm="${rec#*$'\t'}"; [ -e "$top/$sm/.git" ] && notes_repo_guard "$1 submodule $sm" "$top/$sm" 0 ;; esac
+        case "$rec" in 160000*) sm="${rec#*$'\t'}"; [ -e "$top/$sm/.git" ] && notes_repo_guard "$1 submodule $sm" "$top/$sm" 2 ;; esac
       done < <(_g -C "$a" ls-files -z --stage 2>/dev/null)
+      _nsd=$((_nsd-1))
     fi
   fi
   [ "${3:-0}" = 1 ] || return 0
@@ -236,6 +242,12 @@ notes_guard_all() {
   for p in $(compgen -e | grep -E '^GIT_TRACE'); do   # env trace targets (the real operation inherits them)
     v="${!p}"; case "$v" in ""|0|1|2|3|4|5|6|7|8|9|true|false) ;; *) notes_path_guard "$p" "$v" ;; esac
   done
+  # object-store / index variables stay in the environment (non-vault runs are unchanged); they are refused only when they resolve into the vault
+  for p in GIT_OBJECT_DIRECTORY GIT_INDEX_FILE; do
+    v="${!p:-}"; [ -n "$v" ] && notes_path_guard_rel "$p" "$v" "$PRD_DIR" "$CRATE"
+  done
+  v="${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}"
+  while [ -n "$v" ]; do p="${v%%:*}"; [ -n "$p" ] && notes_path_guard_rel GIT_ALTERNATE_OBJECT_DIRECTORIES "$p" "$PRD_DIR" "$CRATE"; case "$v" in *:*) v="${v#*:}" ;; *) v="" ;; esac; done
   notes_path_guard PRD_DIR "$PRD_DIR"; notes_repo_guard PRD_DIR "$PRD_DIR" 1
   notes_path_guard CRATE "$CRATE";     notes_repo_guard CRATE "$CRATE" 0
   for p in LOG:"$LOG" LOG_DIR:"$(dirname "$LOG")" EVD:"$EVD" WEEKS_DIR:"$WEEKS_DIR" WEEK_MARKER:"$WEEKS_DIR/$(iso_week)" \
@@ -262,6 +274,7 @@ notes_guard_all() {
     bases=(""); [ -n "$built" ] && bases+=("$wt")
     for b in "${bases[@]}"; do
       case "$root" in /*) [ -z "$b" ] || continue; r="$root" ;; *) r="${b:-$PWD}/$root" ;; esac
+      r="$(realpath -m -- "$r")"   # normalise ".." through a worktree that may not exist yet, so the glob below sees the real directory
       notes_path_guard BUILD_TARGET_ROOT "$r"
       if [ -n "$built" ]; then
         notes_path_guard BUILD_WORKTREE "$wt"

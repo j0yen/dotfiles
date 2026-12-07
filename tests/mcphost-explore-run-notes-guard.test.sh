@@ -17,6 +17,14 @@
 # naming the vault by url, pushurl, file:// (percent-encoded, spaces), relative
 # path, branch.*.pushRemote, branch.*.remote path, insteadOf and pushInsteadOf;
 # and no false refusal when a read-only remote that is not pulled/pushed names it.
+# CLASSES (r6): relative build roots are scanned (descendant symlink closure)
+# from the worktree the build runs in; submodules are checked recursively
+# (depth <= 8, visited set; nested gitfile and nested .git/modules metadata);
+# GIT_OBJECT_DIRECTORY / GIT_ALTERNATE_OBJECT_DIRECTORIES / GIT_INDEX_FILE stay
+# in the environment and are refused only when they resolve into the vault;
+# a hasconfig: conditional include that sets a trace2 target in the vault is
+# refused (gitdir:/onbranch: includes are not applied by git when trace2 starts,
+# so for those only a refusal-only control exists), a non-applying one is not.
 # CLASSES (r5): symlink closure (a directory symlink that leads outside the
 # root is followed; unreadable dirs / a failing find fail closed with 78);
 # local push/pull destination repos get the same metadata scan; submodule
@@ -80,7 +88,7 @@ assert_eq "$(grep -c notes_guard_all "$mut/.local/bin/mcphost-explore-run.sh")" 
 fresh() {
   cd "$work"; chmod -R u+rwx "$cases" 2>/dev/null
   export EXPLOREFIRST_EXTRA_PATH="$bin" EXPLOREFIRST_SYN="$syn_dir"; unset GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF
-  unset GIT_WORK_TREE GIT_DIR GIT_TRACE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1
+  unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_INDEX_FILE GIT_WORK_TREE GIT_DIR GIT_TRACE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@test.local GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@test.local
   cdir="$cases/$1"; rm -rf "$cdir"; mkdir -p "$cdir/home/repos"
   home="$cdir/home"; vault="$home/Notes"
@@ -97,7 +105,7 @@ fresh() {
   unset SUMMA_VAULT MEMORY_SYNC_REPO GIT_WORK_TREE GIT_DIR GIT_TRACE
 }
 snap() { # full vault state incl. .git
-  ( unset GIT_TRACE GIT_DIR GIT_WORK_TREE GIT_CONFIG_COUNT; export HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1; cd "$vault" && G rev-parse HEAD && G for-each-ref && G reflog && find . -printf '%p %s %T@\n' | sort ) 2>&1
+  ( unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_INDEX_FILE GIT_TRACE GIT_DIR GIT_WORK_TREE GIT_CONFIG_COUNT; export HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1; cd "$vault" && G rev-parse HEAD && G for-each-ref && G reflog && find . -printf '%p %s %T@\n' | sort ) 2>&1
 }
 write_calls_into_vault() { # WRITE git calls (not listings) resolving into the vault
   local d c rv; rv="$(realpath -m "$vault")"
@@ -236,6 +244,22 @@ o_trace2_envext()  { G config --file "$home/.gitconfig" trace2.eventTarget "$vau
 s_trace2_emptyenv() { G config --file "$home/.gitconfig" trace2.eventTarget "$vault/ev.json"; export GIT_TRACE2_EVENT=; }
 s_trace2_plaininclude() { printf '[trace2]\n\teventTarget = %s\n' "$vault/ev.json" > "$home/inc.cfg"; printf '[include]\n\tpath = %s\n' "$home/inc.cfg" > "$home/.gitconfig"; }
 s_trace2_include() { printf '[trace2]\n\teventTarget = %s\n' "$vault/ev.json" > "$home/inc.cfg"; printf '[includeIf "gitdir:%s/"]\n\tpath = %s\n' "$prd" "$home/inc.cfg" > "$home/.gitconfig"; }
+nsub_setup() { local s1="$cdir/subsrc1" s2="$cdir/subsrc2"
+  G init -q "$s2"; ( cd "$s2" && G commit -q --allow-empty -m s2 )
+  G init -q "$s1"; ( cd "$s1" && G commit -q --allow-empty -m s1 && G -c protocol.file.allow=always submodule add -q "$s2" inner >/dev/null 2>&1 && G commit -q -m addinner )
+  ( cd "$prd" && G -c protocol.file.allow=always submodule add -q "$s1" sm >/dev/null 2>&1; G -c protocol.file.allow=always submodule update -q --init --recursive >/dev/null 2>&1; G commit -q -m addsm; G push -q -u origin HEAD 2>/dev/null )
+  ( cd "$s2" && G commit -q --allow-empty -m newer )
+  G -C "$prd" config fetch.recurseSubmodules true; }
+s_nested_gitfile() { nsub_setup; G -C "$vault" remote add origin "$cdir/subsrc2"; printf 'gitdir: %s\n' "$vault/.git" > "$prd/sm/inner/.git"; }
+s_nested_objects() { nsub_setup; local d="$prd/.git/modules/sm/modules/inner"; cp -a "$d/objects/." "$vault/.git/objects/"; rm -rf "$d/objects"; ln -s "$vault/.git/objects" "$d/objects"; }
+o_nested()         { nsub_setup; }
+s_rel_desc() { mkdir -p "$cdir/a/b" "$vault/rel2" "$home/xt/vibeloop-build-1.2.3"; ln -s "$vault/rel2" "$home/xt/vibeloop-build-1.2.3/release"; cd "$cdir/a/b"; export BUILD_TARGET_ROOT="../../../xt"; }
+s_objdir_vault() { export GIT_OBJECT_DIRECTORY="$vault/.git/objects"; }
+o_objdir_ext()   { mkdir -p "$cdir/exobj"; cp -a "$prd/.git/objects/." "$cdir/exobj/"; export GIT_OBJECT_DIRECTORY="$cdir/exobj"; }
+s_alt_vault()    { export GIT_ALTERNATE_OBJECT_DIRECTORIES="$cdir/nothing:$vault/.git/objects"; }
+s_index_vault()  { export GIT_INDEX_FILE="$vault/idx.tmp"; }
+s_trace2_hasconfig() { printf '[trace2]\n\teventTarget = %s\n' "$vault/ev.json" > "$home/inc.cfg"; printf '[remote "x"]\n\turl = https://example.invalid/foo\n[includeIf "hasconfig:remote.*.url:https://example.invalid/*"]\n\tpath = %s\n' "$home/inc.cfg" > "$home/.gitconfig"; }
+o_trace2_hasconfig_nomatch() { printf '[trace2]\n\teventTarget = %s\n' "$vault/ev.json" > "$home/inc.cfg"; printf '[remote "x"]\n\turl = https://example.invalid/foo\n[includeIf "hasconfig:remote.*.url:https://other.invalid/*"]\n\tpath = %s\n' "$home/inc.cfg" > "$home/.gitconfig"; }
 
 runbad prd-env          s_prd_env 64 "" 'evidence/mcp-host'
 runbad prd-alias        s_prd_alias 64 "" 'evidence/mcp-host'
@@ -296,6 +320,13 @@ runbad trace2-empty-env s_trace2_emptyenv 64 "" 'ev.json'
 runbad trace2-include s_trace2_plaininclude 64 "" 'ev.json'
 runguard trace2-includeif-effective-config s_trace2_include   # trace2 starts before gitdir conditions resolve, so the mutant cannot show a write; the guard stays conservative
 runbad submodule-gitdir-vault s_submodule_vault 64 "" 'FETCH_HEAD|refs/remotes/origin'
+runbad rel-build-descendant-link s_rel_desc 64 nobin 'rel2/mcphost'
+runbad nested-submodule-gitfile-vault s_nested_gitfile 64 "" 'FETCH_HEAD|refs/remotes/origin'
+runbad nested-submodule-objects-link s_nested_objects 64 "" '\.git/objects'
+runbad object-directory-vault s_objdir_vault 64 "" '\.git/objects'
+runguard alternates-name-vault s_alt_vault
+runbad index-file-vault s_index_vault 64 "" 'idx.tmp'
+runbad trace2-includeif-hasconfig s_trace2_hasconfig 64 "" 'ev.json'
 # oracle self-check: a path-prefix sibling of the vault is not the vault
 fresh oracle; printf '%s|%s\n' "$vault-archive/x" "-C x push origin" "$vault/x" "-C x tag -l" "$vault/x" "-C x rev-parse HEAD" > "$gl"
 assert_eq "$(write_calls_into_vault | wc -l)" "0" "oracle: sibling prefix and read-only listings are not vault writes"
@@ -342,6 +373,16 @@ fresh rel-build-ok; s_rel_build; export BUILD_TARGET_ROOT="../../../xt"; unset E
 assert_eq "$([ "$rc" != 64 ] && [ "$rc" != 78 ] && echo passed-guard)" "passed-guard" "success: relative build root outside the vault passes the guard"
 assert_eq "$([ -x "$home/xt/vibeloop-build-1.2.3/release/mcphost" ] && echo built)" "built" "success: relative build root reached the cargo step (worktree-relative)"
 assert_eq "$([ "$v0" = "$(snap)" ] && echo same)" "same" "success: relative build root left the vault untouched"
+cd "$work"
+runok nested-submodule-legit o_nested
+runok object-directory-external o_objdir_ext
+runok trace2-includeif-not-applying o_trace2_hasconfig_nomatch
+# relative build root whose build descendant release link stays outside the vault: guard passes, cargo output lands there
+fresh rel-desc-ok; s_rel_desc; rm -f "$home/xt/vibeloop-build-1.2.3/release"; mkdir -p "$cdir/extrel2"; ln -s "$cdir/extrel2" "$home/xt/vibeloop-build-1.2.3/release"; unset EXPLOREFIRST_MCPHOST_BIN; v0="$(snap)"
+"$RUNNER" >"$cdir/out" 2>"$cdir/err" </dev/null; rc=$?
+assert_eq "$([ "$rc" != 64 ] && [ "$rc" != 78 ] && echo passed-guard)" "passed-guard" "success: relative root with an external release link passes the guard"
+assert_eq "$([ -x "$cdir/extrel2/mcphost" ] && echo built)" "built" "success: relative root build output landed through the external release link"
+assert_eq "$([ "$v0" = "$(snap)" ] && echo same)" "same" "success: relative root with external release link left the vault untouched"
 cd "$work"
 runok ro-remote-names-vault s_ro_remote
 assert_eq "$(G -C "$up" rev-parse side 2>/dev/null)" "$(G -C "$prd" rev-parse HEAD)" "success: ro-remote case still pushed to its real remote"
