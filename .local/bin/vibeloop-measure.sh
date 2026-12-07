@@ -36,7 +36,7 @@ PROXY_EVD="$PRD_DIR/evidence/mcp-host/proxy"; ADMIN_KEY_FILE="$HOME/.config/mcph
 # 18:55Z: ledger.jsonl went missing mid-run, reappeared seconds later on
 # autostash pop). Write to $WORK_EVD instead and land_evidence() the finished
 # directory into $PRD_DIR only once, right before it's committed.
-WORK_EVD="${VIBELOOP_WORK_EVD:-$HOME/.cache/vibeloop-evidence}"; mkdir -p "$WORK_EVD"
+WORK_EVD="${VIBELOOP_WORK_EVD:-$HOME/.cache/vibeloop-evidence}"  # mkdir moved below the A1296 Notes guard
 land_evidence() { # $1 = work dir, $2 = final dir inside $PRD_DIR
   mkdir -p "$(dirname "$2")"; rm -rf "$2"; mv "$1" "$2"; }
 export WORK_EVD
@@ -178,23 +178,59 @@ ROLLED_BACK_STATE="$(rolled_back_state_path)"
 # below uses these so its ~52G CARGO_TARGET_DIR never sits on the root
 # filesystem. tests/vibeloop-target-root.test.sh sources this file directly.
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/vibeloop-target-root.sh"
-# A1296 Notes safety: PRD_DIR and CRATE are final here (env, limits file and libs have all
-# run) and every later line writes git/ledger state under them. Refuse, before any effect, a
-# target that is the Notes vault by any route: realpath (symlink, .., trailing slash), inside
-# the vault tree (also a not-yet-existing path), or sharing the vault's git dir (dev:inode).
-_nv_gd() { git -C "$1" rev-parse --absolute-git-dir 2>/dev/null | { read -r d && stat -Lc '%d:%i' -- "$d" 2>/dev/null; }; }
-for _nv_var in PRD_DIR CRATE; do
-  _nv_t="$(realpath -m -- "${!_nv_var}" 2>/dev/null)" || _nv_t="${!_nv_var}"
-  _nv_a="$_nv_t"; while [ ! -d "$_nv_a" ] && [ "$_nv_a" != / ]; do _nv_a="$(dirname "$_nv_a")"; done
-  _nv_tg="$(_nv_gd "$_nv_a")"
-  for _nv_v in "$HOME/Notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}"; do
-    [ -n "$_nv_v" ] && [ -d "$_nv_v" ] || continue
-    _nv_r="$(realpath -- "$_nv_v" 2>/dev/null)" || continue; _nv_vg="$(_nv_gd "$_nv_r")"
-    if [ "$_nv_t" = "$_nv_r" ] || [ "${_nv_t#"$_nv_r"/}" != "$_nv_t" ] || { [ -n "$_nv_vg" ] && [ "$_nv_tg" = "$_nv_vg" ]; }; then
-      log "REFUSED: $_nv_var resolves to the Notes vault (A1296 Notes safety); no git or ledger effect run"; exit 78
-    fi
-  done
+# >>> A1296 NOTES GUARD
+# A1296 Notes safety. PRD_DIR/CRATE and every path derived from them are final here (env,
+# limits file and libs have run); nothing above writes anywhere (WORK_EVD's mkdir was moved
+# below this block). Refuse, to stderr only, before any write, if a git target or any derived
+# write root is the Notes vault by any route (see tests/vibeloop-measure-notes-guard.test.sh
+# header for accepted limits). Git env redirection is cleared so `git -C <target>` is honest.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+for _nv_k in $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$'); do unset "$_nv_k"; done
+_nv_rp() { realpath -m -- "$1" 2>/dev/null || printf '%s' "$1"; }
+_nv_in() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }  # $1 equals or lies under $2
+_nv_id() { stat -Lc '%d:%i' -- "$1" 2>/dev/null; }
+_nv_git() { # $1=dir -> "commondir-id|toplevel-realpath" of its nearest existing ancestor
+  local a="$1" c t
+  while [ ! -d "$a" ] && [ "$a" != / ]; do a="$(dirname "$a")"; done
+  c="$(git -C "$a" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && c="$(_nv_id "$c")" || c=
+  t="$(git -C "$a" rev-parse --show-toplevel 2>/dev/null)" && t="$(_nv_rp "$t")" || t=
+  printf '%s|%s' "$c" "$t"
+}
+_nv_roots=(); _nv_gids=()
+for _nv_v in "$HOME/Notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}" "$HOME/repos/notes"; do
+  [ -n "$_nv_v" ] && [ -d "$_nv_v" ] || continue
+  _nv_roots+=("$(_nv_rp "$_nv_v")"); _nv_x="$(_nv_git "$_nv_v")"; [ -n "${_nv_x%%|*}" ] && _nv_gids+=("${_nv_x%%|*}")
 done
+_nv_hit() { # $1=realpath -> 0 when it is or lies under a vault root
+  local r; for r in "${_nv_roots[@]}"; do _nv_in "$1" "$r" && return 0; done; return 1; }
+_nv_refuse() { echo "vibeloop-measure: REFUSED: $1 resolves to the Notes vault (A1296 Notes safety); no effect ran" >&2; exit 78; }
+if [ "${#_nv_roots[@]}" -gt 0 ]; then
+  # derived write roots: every path this script or its libs write to, symlinks resolved
+  for _nv_var in PRD_DIR CRATE MLEDGER EVD PROXY_EVD BASELINE NOISE_FLOOR CL LOG WORK_EVD CAL DEPLOY SYN; do
+    _nv_hit "$(_nv_rp "${!_nv_var}")" && _nv_refuse "$_nv_var"
+  done
+  for _nv_p in "${MCPHOST_DEPLOY_LOCK_PATH:-$HOME/.cache/mcphost-deploy/redeploy.lock}" "$ROLLED_BACK_STATE" "$HOME/.config/vibeloop/measure-cycle-skips"; do
+    _nv_hit "$(_nv_rp "$_nv_p")" && _nv_refuse "derived path $_nv_p"
+  done
+  for _nv_var in PRD_DIR CRATE; do   # git identity: common dir, work-tree top-level, local push destinations
+    _nv_x="$(_nv_git "${!_nv_var}")"; _nv_t="$(_nv_rp "${!_nv_var}")"
+    for _nv_g in "${_nv_gids[@]}"; do [ -n "${_nv_x%%|*}" ] && [ "${_nv_x%%|*}" = "$_nv_g" ] && _nv_refuse "$_nv_var (git common dir)"; done
+    [ -n "${_nv_x#*|}" ] && _nv_hit "${_nv_x#*|}" && _nv_refuse "$_nv_var (work tree)"
+    [ -d "${!_nv_var}/.git" ] || [ -f "${!_nv_var}/.git" ] || continue
+    _nv_urls="$({ git -C "${!_nv_var}" remote 2>/dev/null; git -C "${!_nv_var}" config --get-regexp '^(branch\..*\.pushremote|remote\.pushdefault)$' 2>/dev/null | awk '{print $2}'; } | sort -u | while read -r _nv_r; do
+      git -C "${!_nv_var}" remote get-url --push --all "$_nv_r" 2>/dev/null || git -C "${!_nv_var}" ls-remote --get-url "$_nv_r" 2>/dev/null; done)"
+    while IFS= read -r _nv_u; do
+      [ -n "$_nv_u" ] || continue; _nv_u="${_nv_u#file://}"
+      case "$_nv_u" in *://*) continue;; esac   # network URL: not a local path
+      [ "$_nv_u" != "${_nv_u%%:*}" ] && case "${_nv_u%%:*}" in */*) ;; *) continue;; esac   # scp-style host:path
+      case "$_nv_u" in /*) ;; *) _nv_u="${!_nv_var}/$_nv_u";; esac
+      _nv_u="$(_nv_rp "$_nv_u")"; _nv_hit "$_nv_u" && _nv_refuse "$_nv_var push destination"
+      _nv_x="$(_nv_git "$_nv_u")"; for _nv_g in "${_nv_gids[@]}"; do [ -n "${_nv_x%%|*}" ] && [ "${_nv_x%%|*}" = "$_nv_g" ] && _nv_refuse "$_nv_var push destination"; done
+    done <<< "$_nv_urls"
+  done
+fi
+mkdir -p "$WORK_EVD"
+# <<< A1296 NOTES GUARD
 mkdir -p "$EVD" "$PROXY_EVD" "$(dirname "$CAL")"; [ -f "$CAL" ] || echo 2 > "$CAL"
 VIBELOOP_WATCHDOG_SECS="${VIBELOOP_WATCHDOG_SECS:-1200}"
 SYNTHORG_SEED="${SYNTHORG_SEED:-0}"                                          # PRD-mcphost-measure-comparable req 5: fixed, never wall-clock.
