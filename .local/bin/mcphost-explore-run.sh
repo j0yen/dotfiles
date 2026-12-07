@@ -74,30 +74,78 @@ else
 fi
 SYSTEMCTL_UNIT="${EXPLOREFIRST_VIBELOOP_UNIT:-claude-vibeloop-work.service}"
 WORK="${EXPLOREFIRST_WORK:-}"
-[ -n "$WORK" ] || WORK="$(mktemp -d "${TMPDIR:-/tmp}/mcphost-explore-work.XXXXXX")"
 
-# A1296 Notes safety: this script runs git writes (pull/add/commit/push) in
-# PRD_DIR and reads CRATE tags. Neither may resolve to the Notes vault by any
-# route (env override, symlink, relative/.. path, subdirectory, or a clone
-# sharing the vault's git dir): the vault has its own reviewed activation
-# contract. Runs before the first effect (mkdir/git); a missing vault passes.
-notes_guard() { # $1=variable name $2=target path
-  local name="$1" t v vr tr vg tg vt
-  t="$(realpath -m -- "$2" 2>/dev/null)" || t="$2"
-  tg="$(git -C "$t" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && tg="$(stat -Lc %d:%i -- "$tg" 2>/dev/null)" || tg=""
-  for v in "$HOME/Notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}"; do
-    [ -n "$v" ] && [ -e "$v" ] || continue
-    vr="$(realpath -- "$v" 2>/dev/null)" || continue
-    vg="$(git -C "$vr" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && vg="$(stat -Lc %d:%i -- "$vg" 2>/dev/null)" || vg=""
-    if [ "$t" = "$vr" ] || [ "${t#"$vr"/}" != "$t" ] || { [ -n "$tg" ] && [ "$tg" = "$vg" ]; }; then
-      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) mcphost-explore-run: refusing: $name resolves to the Notes vault (A1296 Notes safety)" >> "${LOG:-/dev/stderr}" 2>/dev/null \
-        || echo "mcphost-explore-run: refusing: $name resolves to the Notes vault" >&2
-      exit 64
-    fi
+# >>> A1296 Notes safety guard (begin) >>>
+# This script runs git writes (pull/add/commit/push) and file writes under
+# PRD_DIR/LOG/WORK/TMPDIR, and reads CRATE. None of those may reach the Notes
+# vault (the reviewed activation contract owns it) by any route: env override,
+# symlink, "..", subdirectory, linked worktree, core.worktree, git metadata
+# kept inside the vault, a symlinked evidence/ledger parent, or a push URL that
+# names the vault. The guard decides BEFORE any write (no mkdir/mktemp/log
+# line); its refusal goes to stderr only. A host with no vault passes.
+# Accepted limits: bind mounts of a vault subtree, hardlinked output files,
+# check-versus-use races, SYN (read/exec only), GIT_CONFIG_GLOBAL/SYSTEM files.
+for _gv in $(compgen -e | grep -E '^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|CONFIG_(COUNT|PARAMETERS|KEY_.*|VALUE_.*))$'); do unset "$_gv"; done
+_nvaults=()
+for _v in "$HOME/Notes" "$HOME/repos/notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}"; do
+  [ -n "$_v" ] && [ -d "$_v" ] && _nvaults+=("$(realpath -- "$_v")")
+done
+_nin() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }   # $1 equals/inside $2
+_nid() { stat -Lc %d:%i -- "$1" 2>/dev/null; }
+_nrefuse() { echo "mcphost-explore-run: refusing: $1 resolves to the Notes vault (A1296 Notes safety)" >&2; exit 64; }
+_ngit() { git -C "$1" rev-parse --path-format=absolute "$2" 2>/dev/null; }
+notes_path_guard() { # $1=name $2=path: resolved path, or any ancestor, is a vault
+  local t a vr
+  t="$(realpath -m -- "$2" 2>/dev/null)" || return 0
+  for vr in "${_nvaults[@]}"; do
+    _nin "$t" "$vr" && _nrefuse "$1"
+    a="$t"
+    while :; do
+      [ -e "$a" ] && [ "$(_nid "$a")" = "$(_nid "$vr")" ] && _nrefuse "$1"
+      [ "$a" = / ] && break
+      a="$(dirname "$a")"
+    done
   done
 }
-notes_guard PRD_DIR "$PRD_DIR"
-notes_guard CRATE "$CRATE"
+notes_repo_guard() { # $1=name $2=dir $3=check-push(1/0): git identity of the target
+  local a r u p vr x vgc
+  a="$(realpath -m -- "$2" 2>/dev/null)" || return 0
+  while [ ! -d "$a" ] && [ "$a" != / ]; do a="$(dirname "$a")"; done
+  [ -n "$(_ngit "$a" --git-common-dir)" ] || return 0
+  for vr in "${_nvaults[@]}"; do
+    vgc="$(_ngit "$vr" --git-common-dir)"
+    for x in "$(_ngit "$a" --git-common-dir)" "$(_ngit "$a" --git-dir)" "$(_ngit "$a" --show-toplevel)"; do
+      [ -n "$x" ] || continue
+      x="$(realpath -m -- "$x")"
+      _nin "$x" "$vr" && _nrefuse "$1"
+      [ -n "$vgc" ] && [ "$(_nid "$x")" = "$(_nid "$vgc")" ] && _nrefuse "$1"
+    done
+    [ -n "$vgc" ] && [ "$(_nid "$(_ngit "$a" --git-common-dir)")" = "$(_nid "$vgc")" ] && _nrefuse "$1"
+  done
+  [ "${3:-0}" = 1 ] || return 0
+  for r in $(git -C "$a" remote 2>/dev/null) $(git -C "$a" config --get-regexp '^branch\..*\.pushremote$' 2>/dev/null | awk '{print $2}') $(git -C "$a" config remote.pushdefault 2>/dev/null); do
+    for u in $(git -C "$a" remote get-url --all --push "$r" 2>/dev/null || echo "$r"); do
+      case "$u" in file://*) p="${u#file://}" ;; *://*|*:*) continue ;; *) p="$u" ;; esac
+      case "$p" in /*) ;; *) p="$a/$p" ;; esac
+      notes_path_guard "$1 push destination" "$p"
+      notes_repo_guard "$1 push destination" "$p" 0
+    done
+  done
+}
+notes_guard_all() {
+  [ "${#_nvaults[@]}" -gt 0 ] || return 0
+  local n p
+  notes_path_guard PRD_DIR "$PRD_DIR"; notes_repo_guard PRD_DIR "$PRD_DIR" 1
+  notes_path_guard CRATE "$CRATE";     notes_repo_guard CRATE "$CRATE" 1
+  for p in LOG:"$LOG" LOG_DIR:"$(dirname "$LOG")" EVD:"$EVD" WEEKS_DIR:"$WEEKS_DIR" LEDGER:"$LEDGER" \
+           LEDGER_DIR:"$(dirname "$LEDGER")" DREAM_LOG:"$DREAM_LOG" DREAM_LOG_DIR:"$(dirname "$DREAM_LOG")" \
+           WORK:"$WORK" TMPDIR:"${TMPDIR:-/tmp}"; do
+    n="${p%%:*}"; [ -n "${p#*:}" ] && notes_path_guard "$n" "${p#*:}"
+  done
+}
+notes_guard_all
+# <<< A1296 Notes safety guard (end) <<<
+[ -n "$WORK" ] || WORK="$(mktemp -d "${TMPDIR:-/tmp}/mcphost-explore-work.XXXXXX")"
 
 mkdir -p "$(dirname "$LOG")" "$EVD" "$WEEKS_DIR" "$(dirname "$LEDGER")" "$(dirname "$DREAM_LOG")"
 

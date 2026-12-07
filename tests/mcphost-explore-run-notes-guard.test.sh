@@ -1,10 +1,25 @@
 #!/usr/bin/env bash
 # tests/mcphost-explore-run-notes-guard.test.sh — A1296 Notes safety: the
-# runner must refuse a PRD_DIR/CRATE that resolves to the Notes vault (env
-# override, symlink alias, ".." path, subdirectory, sibling clone sharing the
-# git dir) before any git or write effect. Known-bad cases, a reachable
-# success case, and a mutant (guard calls removed) that must fail the
-# known-bad cases. Scratch only: throwaway HOME, recording git stub.
+# runner must refuse any target whose writes could reach the Notes vault,
+# before ANY write effect. Every case builds a FRESH home + vault + PRD repo
+# (no shared state between cases or between guarded and mutant runs); the
+# mutant run deletes the guard block and must visibly write into that case's
+# own vault (snapshot change or a recorded git call resolving into the vault).
+#
+# COVERED routes: env/symlink/".."/subdir PRD_DIR and CRATE; linked worktree of
+# the vault; core.worktree redirect; GIT_WORK_TREE/GIT_DIR injection (unset,
+# unrelated GIT_DIR must NOT falsely refuse); git dir kept inside the vault;
+# physical vault ~/repos/notes with ~/Notes absent; symlinked evidence /
+# ledger-parent / dream-log-parent; LOG naming a vault file; TMPDIR in the
+# vault (default WORK mktemp); nonexistent descendant through a symlink alias;
+# push destination (url, pushurl, file://, branch.*.pushRemote) naming the vault.
+# ACCEPTED LIMITS (not covered, by design of this bounded correction):
+#   - bind mounts of a vault SUBTREE (needs privilege to create; a bind of the
+#     whole vault dir is caught by the ancestor device:inode walk);
+#   - hardlinked output files (ledger/dream-log hardlinked to a vault file);
+#   - check-versus-use races (a path swapped after the guard decided);
+#   - SYN (the synthorg checkout is executed, not written by this script);
+#   - GIT_CONFIG_GLOBAL/SYSTEM files and git hooks that redirect git.
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=explorefirst_test_helpers.sh
@@ -12,100 +27,144 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 explorefirst_setup
 real_git="$(command -v git)"
-export HOME="$work/home"
-vault="$HOME/Notes"
-mkdir -p "$vault" "$HOME/.local/bin"
-( cd "$vault" && git init -q && echo note > n.md && git add n.md && git commit -q -m init )
-gitcalls="$work/git-calls"; : > "$gitcalls"
+cases="$work/cases"; mkdir -p "$cases"
+# recording git stub: logs the RESOLVED destination of each call (-C dir or cwd)
 cat > "$bin/git" <<STUB
 #!/usr/bin/env bash
-printf '%s|%s\n' "\$PWD" "\$*" >> "$gitcalls"
+d="\$PWD"; a=("\$@")
+for ((i=0;i<\${#a[@]};i++)); do [ "\${a[i]}" = -C ] && d="\$(realpath -m -- "\${a[i+1]}")"; done
+printf '%s|%s\n' "\$(realpath -m -- "\$d")" "\$*" >> "\${GITSTUB_LOG:-/dev/null}"
 exec "$real_git" "\$@"
 STUB
 chmod +x "$bin/git"
+G() { "$real_git" "$@"; }
 
-# mutant runner: same script with the guard invocations removed
+# mutant: the guard block deleted
 mut="$work/mutant"; mkdir -p "$mut/.local/bin"
 ln -s "$REPO_ROOT/.local/lib" "$mut/.local/lib"
-grep -v '^notes_guard [A-Z_]* "' "$RUNNER" > "$mut/.local/bin/mcphost-explore-run.sh"
+sed '/^# >>> A1296 Notes safety guard/,/^# <<< A1296 Notes safety guard/d' "$RUNNER" > "$mut/.local/bin/mcphost-explore-run.sh"
 chmod +x "$mut/.local/bin/mcphost-explore-run.sh"
-assert_eq "$(diff "$RUNNER" "$mut/.local/bin/mcphost-explore-run.sh" | grep -c '^<')" "2" "mutant removes exactly the two guard calls"
+assert_eq "$(grep -c notes_guard_all "$mut/.local/bin/mcphost-explore-run.sh")" "0" "mutant has no guard"
 
-snap() { # vault state: HEAD, reflog, tree listing
-  "$real_git" -C "$vault" rev-parse HEAD
-  "$real_git" -C "$vault" reflog
-  ( cd "$vault" && find . -path ./.git -prune -o -print | sort )
+# fresh: build an isolated case (sets cdir home vault prd crate up gl + env)
+fresh() {
+  unset GIT_WORK_TREE GIT_DIR
+  cdir="$cases/$1"; rm -rf "$cdir"; mkdir -p "$cdir/home/repos"
+  home="$cdir/home"; vault="$home/Notes"
+  G init -q "$vault"; ( cd "$vault" && echo n > n.md && G add n.md && G commit -q -m init )
+  up="$cdir/up.git"; G init -q --bare "$up"
+  prd="$cdir/PRDs"; G clone -q "$up" "$prd" 2>/dev/null
+  ( cd "$prd" && mkdir -p notes vibeloop && : > notes/dream-log.md && G add -A 2>/dev/null; G commit -q --allow-empty -m init && G push -q origin HEAD 2>/dev/null )
+  crate="$cdir/crate"; mkdir -p "$crate"; ( cd "$crate" && G init -q && G commit -q --allow-empty -m i && G tag v1.2.3 )
+  gl="$cdir/gitcalls"; : > "$gl"
+  export HOME="$home" GITSTUB_LOG="$gl" TMPDIR="$cdir/tmp"; mkdir -p "$TMPDIR"
+  export EXPLOREFIRST_PRD_DIR="$prd" EXPLOREFIRST_CRATE="$crate" EXPLOREFIRST_LOG="$cdir/journal.log" EXPLOREFIRST_WORK="$cdir/scratch" EXPLOREFIRST_NO_PUSH=1
+  export EXPLOREFIRST_MCPHOST_BIN="$bin/mcphost"
+  unset SUMMA_VAULT MEMORY_SYNC_REPO GIT_WORK_TREE GIT_DIR
 }
-# run_case RUNNER VAR VALUE -> sets rc, vault_changed (0/1), vault_git_calls
-run_case() {
-  local runner="$1" var="$2" val="$3" before after
-  : > "$gitcalls"; : > "$log_file"
-  before="$(snap)"
-  env "$var=$val" "$runner" >"$work/out" 2>&1 </dev/null
-  rc=$?
+snap() { # full vault state incl. .git
+  ( cd "$vault" && G rev-parse HEAD && G for-each-ref && G reflog && find . -printf '%p %s %T@\n' | sort ) 2>&1
+}
+touch_vault_calls() { # git calls (other than the guard's read-only probes) resolving into the vault
+  local n=0 d c
+  while IFS='|' read -r d c; do
+    case "$c" in *rev-parse*|*"remote"*|*"config --get"*|*"config remote"*) continue ;; esac
+    case "$d" in "$(realpath "$vault")"|"$(realpath "$vault")"/*) n=$((n+1)) ;; esac
+  done < "$gl"
+  echo "$n"
+}
+# runcase LABEL SETUP-FN [crate]: guarded run then mutant run, each on a fresh case
+runbad() { # $1=label $2=setup function (after fresh) $3=expected-guarded-rc (64) $4=var-to-unset-MCPHOST_BIN
+  local label="$1" setup="$2" want="${3:-64}"
+  fresh "g-$label"; "$setup"; [ "${4:-}" = crate ] && unset EXPLOREFIRST_MCPHOST_BIN
+  local before after; before="$(snap)"
+  "$RUNNER" >"$cdir/out" 2>"$cdir/err" </dev/null; local rc=$?
   after="$(snap)"
-  vault_changed=0; [ "$before" = "$after" ] || vault_changed=1
-  # any git call other than the guard's own read-only identity probe
-  vault_git_calls="$(grep -vc 'rev-parse --path-format=absolute --git-common-dir' "$gitcalls")"
+  assert_eq "$rc" "$want" "guarded: $label exit"
+  assert_eq "$([ "$before" = "$after" ] && echo same)" "same" "guarded: $label vault snapshot unchanged"
+  assert_eq "$(touch_vault_calls)" "0" "guarded: $label no git write call resolved into the vault"
+  if [ "$want" = 64 ]; then
+    assert_contains "$(cat "$cdir/err")" "resolves to the Notes vault" "guarded: $label refusal on stderr"
+    assert_eq "$(cat "$cdir/journal.log" 2>/dev/null | grep -c 'Notes vault')" "0" "guarded: $label refusal not logged to a file"
+  fi
+  fresh "m-$label"; "$setup"; [ "${4:-}" = crate ] && unset EXPLOREFIRST_MCPHOST_BIN
+  before="$(snap)"
+  "$mut/.local/bin/mcphost-explore-run.sh" >"$cdir/out" 2>"$cdir/err" </dev/null
+  after="$(snap)"
+  local bad=0; { [ "$before" != "$after" ] || [ "$(touch_vault_calls)" != 0 ]; } && bad=1
+  assert_eq "$bad" "1" "mutant: $label writes into its own vault without the guard"
 }
-ln -s "$vault" "$work/alias"
-mkdir -p "$vault/sub" "$work/elsewhere"
-"$real_git" -C "$vault" worktree list >/dev/null 2>&1
-clone="$work/sharedgit"; mkdir -p "$clone"
-# a work tree sharing the vault's git dir
-"$real_git" -C "$vault" worktree add -q --detach "$clone/wt" >/dev/null 2>&1 || true
-ln -s "$vault" "$work/vaultlink-for-summa"
+add_incoming() { # an upstream change so `git pull` has something to check out
+  local o="$cdir/other"; G clone -q "$up" "$o" 2>/dev/null
+  ( cd "$o" && echo x > incoming.txt && G add incoming.txt && G commit -q -m inc && G push -q origin HEAD 2>/dev/null )
+}
 
-declare -a cases=(
-  "env PRD_DIR|EXPLOREFIRST_PRD_DIR|$vault"
-  "symlink alias PRD_DIR|EXPLOREFIRST_PRD_DIR|$work/alias"
-  "relative .. PRD_DIR|EXPLOREFIRST_PRD_DIR|$work/elsewhere/../home/Notes/"
-  "subdir of vault PRD_DIR|EXPLOREFIRST_PRD_DIR|$vault/sub"
-  "env CRATE|EXPLOREFIRST_CRATE|$vault"
-  "symlink alias CRATE|EXPLOREFIRST_CRATE|$work/alias"
-)
-for c in "${cases[@]}"; do
-  IFS='|' read -r label var val <<< "$c"
-  save_bin="$EXPLOREFIRST_MCPHOST_BIN"
-  [ "$var" = EXPLOREFIRST_CRATE ] && unset EXPLOREFIRST_MCPHOST_BIN   # force the CRATE tag-resolution git path
-  run_case "$RUNNER" "$var" "$val"
-  assert_eq "$rc" "64" "guarded: $label refused (exit 64)"
-  assert_contains "$(cat "$log_file")" "resolves to the Notes vault" "guarded: $label logs the refusal"
-  assert_eq "$vault_changed" "0" "guarded: $label leaves vault HEAD/reflog/files unchanged"
-  assert_eq "$vault_git_calls" "0" "guarded: $label ran no git against the vault (stub call log)"
-  # mutant: the unguarded script must do something bad (vault changed or git touched it)
-  run_case "$mut/.local/bin/mcphost-explore-run.sh" "$var" "$val"
-  bad=0; { [ "$vault_changed" = 1 ] || [ "$vault_git_calls" != 0 ]; } && bad=1
-  assert_eq "$bad" "1" "mutant: $label reaches the vault without the guard"
-  # restore anything the mutant may have created in the vault
-  "$real_git" -C "$vault" reset -q --hard HEAD >/dev/null 2>&1; "$real_git" -C "$vault" clean -qfd -e .git >/dev/null 2>&1
-  export EXPLOREFIRST_MCPHOST_BIN="$save_bin"
-done
+s_prd_env()     { export EXPLOREFIRST_PRD_DIR="$vault"; }
+s_prd_alias()   { ln -s "$vault" "$cdir/alias"; export EXPLOREFIRST_PRD_DIR="$cdir/alias"; }
+s_prd_dotdot()  { export EXPLOREFIRST_PRD_DIR="$cdir/tmp/../home/Notes/"; }
+s_prd_subdir()  { mkdir -p "$vault/sub"; export EXPLOREFIRST_PRD_DIR="$vault/sub"; }
+s_prd_nonexist_alias() { ln -s "$vault" "$cdir/alias"; export EXPLOREFIRST_PRD_DIR="$cdir/alias/new/deeper"; }
+s_crate_env()   { export EXPLOREFIRST_CRATE="$vault"; }
+s_crate_alias() { ln -s "$vault" "$cdir/alias"; export EXPLOREFIRST_CRATE="$cdir/alias"; }
+s_worktree()    { G -C "$vault" worktree add -q --detach "$cdir/wt" >/dev/null 2>&1; export EXPLOREFIRST_PRD_DIR="$cdir/wt"; }
+s_core_worktree() { add_incoming; G -C "$prd" config core.worktree "$vault"; }
+s_git_work_tree() { add_incoming; export GIT_WORK_TREE="$vault"; }
+s_gitdir_in_vault() { rm -rf "$cdir/ext"; mkdir -p "$vault/.git/modules"; G init -q --separate-git-dir "$vault/.git/modules/aux" "$cdir/ext" >/dev/null 2>&1; export EXPLOREFIRST_PRD_DIR="$cdir/ext"; }
+s_physical_vault() { mv "$vault" "$home/repos/notes"; vault="$home/repos/notes"; export EXPLOREFIRST_PRD_DIR="$vault"; }
+s_summa_vault() { mkdir -p "$cdir/sv"; G init -q "$cdir/sv"; ( cd "$cdir/sv" && G commit -q --allow-empty -m i ); vault="$cdir/sv"; export SUMMA_VAULT="$vault" EXPLOREFIRST_PRD_DIR="$vault"; }
+s_evidence_link() { mkdir -p "$vault/ev"; ln -s "$vault/ev" "$prd/evidence"; }
+s_ledger_link()   { mkdir -p "$vault/vl"; rm -rf "$prd/vibeloop"; ln -s "$vault/vl" "$prd/vibeloop"; }
+s_dream_link()    { mkdir -p "$vault/nt"; rm -rf "$prd/notes"; ln -s "$vault/nt" "$prd/notes"; }
+s_tmpdir_vault()  { export TMPDIR="$vault"; unset EXPLOREFIRST_WORK; }
+s_log_vault()     { : > "$vault/existing.log"; G -C "$vault" add existing.log; G -C "$vault" commit -q -m log; export EXPLOREFIRST_LOG="$vault/existing.log"; }
+pushsetup() { G -C "$prd" checkout -q -b side; G -C "$prd" config push.default current; }
+s_push_url()    { pushsetup; G -C "$prd" remote set-url origin "$vault"; unset EXPLOREFIRST_NO_PUSH; }
+s_push_pushurl(){ pushsetup; G -C "$prd" remote set-url --push origin "$vault/.git"; unset EXPLOREFIRST_NO_PUSH; }
+s_push_file()   { pushsetup; G -C "$prd" remote set-url origin "file://$vault"; unset EXPLOREFIRST_NO_PUSH; }
+s_push_rel()    { pushsetup; G -C "$prd" remote set-url origin "../home/Notes"; unset EXPLOREFIRST_NO_PUSH; }
+s_push_remote() { pushsetup; G -C "$prd" remote add vlt "$vault"; G -C "$prd" config branch.side.pushRemote vlt; unset EXPLOREFIRST_NO_PUSH; }
 
-# shared git dir: an out-of-tree worktree of the vault repo
-if [ -d "$clone/wt" ]; then
-  run_case "$RUNNER" EXPLOREFIRST_PRD_DIR "$clone/wt"
-  assert_eq "$rc" "64" "guarded: worktree sharing the vault git dir refused (exit 64)"
-  assert_eq "$vault_changed" "0" "guarded: shared-git-dir case leaves vault unchanged"
-else
-  echo "NOT OK - could not create shared-git-dir worktree"; fail=1
-fi
+runbad prd-env          s_prd_env
+runbad prd-alias        s_prd_alias
+runbad prd-dotdot       s_prd_dotdot
+runbad prd-subdir       s_prd_subdir
+runbad prd-nonexist-alias s_prd_nonexist_alias
+runbad crate-env        s_crate_env 64 crate
+runbad crate-alias      s_crate_alias 64 crate
+runbad worktree         s_worktree
+runbad core-worktree    s_core_worktree
+runbad gitdir-in-vault  s_gitdir_in_vault
+runbad physical-vault   s_physical_vault
+runbad summa-vault      s_summa_vault
+runbad evidence-link    s_evidence_link
+runbad ledger-link      s_ledger_link
+runbad dream-link       s_dream_link
+runbad tmpdir-vault     s_tmpdir_vault
+runbad log-vault        s_log_vault
+runbad push-url         s_push_url
+runbad push-pushurl     s_push_pushurl
+runbad push-file        s_push_file
+runbad push-relative    s_push_rel
+runbad push-remote-name s_push_remote
+# GIT_WORK_TREE injection: the env is neutralized, so the run is legitimate and the vault stays untouched; mutant writes the vault
+runbad git-work-tree    s_git_work_tree 0
 
-# SUMMA_VAULT as an additional vault identity
-mkdir -p "$work/summa"; ( cd "$work/summa" && "$real_git" init -q && "$real_git" commit -q --allow-empty -m i )
-run_case "$RUNNER" SUMMA_VAULT "$work/summa"   # vault elsewhere; default PRD_DIR is non-vault: must pass the guard
-assert_eq "$rc" "0" "guarded: unrelated SUMMA_VAULT does not block a non-vault target"
-SUMMA_VAULT="$work/summa" EXPLOREFIRST_PRD_DIR="$work/summa" "$RUNNER" >/dev/null 2>&1 </dev/null; assert_eq "$?" "64" "guarded: PRD_DIR == SUMMA_VAULT refused"
-rm -rf "$work/scratch"
+# unrelated absolute GIT_DIR must not falsely refuse a legitimate target
+fresh gitdir-unrelated; G init -q "$cdir/other"; export GIT_DIR="$cdir/other/.git"
+"$RUNNER" >"$cdir/out" 2>&1 </dev/null; assert_eq "$?" "0" "unrelated GIT_DIR does not falsely refuse"
+unset GIT_DIR
 
-# reachable success: non-vault scratch target gets past the guard and performs its first guarded effect
-rm -rf "$work/scratch"; : > "$log_file"; : > "$gitcalls"
-export EXPLOREFIRST_NOW="2026-09-20T03:00:00Z"
-before_head="$("$real_git" -C "$prd_dir" rev-parse HEAD)"
-"$RUNNER" >"$work/out" 2>&1 </dev/null; rc=$?
-assert_eq "$rc" "0" "success: non-vault target runs clean"
-assert_eq "$([ "$("$real_git" -C "$prd_dir" rev-parse HEAD)" != "$before_head" ] && echo yes)" "yes" "success: first guarded effect ran (pack commit landed in the scratch PRD repo)"
-assert_contains "$(cat "$gitcalls")" "commit -q -m mcphost-explore: pack" "success: stub log shows the guarded git commit"
-assert_eq "$("$real_git" -C "$vault" rev-parse HEAD | wc -l)" "1" "success: vault still intact"
+# no vault on the host: guard passes; reachable success performs its first guarded effect
+fresh success-novault; rm -rf "$vault"; vault="$cdir/none"
+h0="$(G -C "$prd" rev-parse HEAD)"
+"$RUNNER" >"$cdir/out" 2>&1 </dev/null; assert_eq "$?" "0" "success (no vault on host): exit 0"
+assert_eq "$([ "$(G -C "$prd" rev-parse HEAD)" != "$h0" ] && echo yes)" "yes" "success (no vault): pack commit landed"
+# vault present, legitimate scratch target incl. push to a non-vault bare remote
+fresh success-vault; h0="$(G -C "$prd" rev-parse HEAD)"; v0="$(snap)"; unset EXPLOREFIRST_NO_PUSH
+"$RUNNER" >"$cdir/out" 2>&1 </dev/null; assert_eq "$?" "0" "success (vault present): exit 0"
+assert_eq "$([ "$(G -C "$prd" rev-parse HEAD)" != "$h0" ] && echo yes)" "yes" "success (vault present): pack commit landed"
+assert_eq "$(G -C "$up" rev-parse HEAD 2>/dev/null)" "$(G -C "$prd" rev-parse HEAD)" "success: push reached the non-vault remote"
+assert_contains "$(cat "$gl")" "commit -q -m mcphost-explore: pack" "success: stub log shows the guarded commit"
+assert_eq "$([ "$v0" = "$(snap)" ] && echo same)" "same" "success: vault untouched"
 
 [ "$fail" = 0 ] && echo "ALL OK" || { echo "FAILED"; exit 1; }
