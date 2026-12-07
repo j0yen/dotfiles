@@ -182,12 +182,17 @@ ROLLED_BACK_STATE="$(rolled_back_state_path)"
 # A1296 Notes safety. PRD_DIR/CRATE and every path derived from them are final here (env,
 # limits file and libs have run); nothing above writes anywhere (WORK_EVD's mkdir was moved
 # below this block). Refuse, to stderr only, before any write, if a git target, its git
-# metadata, a PRD push destination or any derived write root is the Notes vault by any route
-# (accepted limits: see tests/vibeloop-measure-notes-guard.test.sh header). Git env
-# redirection and tracing are cleared first so `git -C <target>` is honest and probes write nothing.
-unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
-for _nv_k in $(compgen -e | grep -E '^(GIT_CONFIG_(KEY|VALUE)_[0-9]+|GIT_TRACE[A-Z0-9_]*)$'); do unset "$_nv_k"; done
-_nv_g() { git --no-optional-locks "$@"; }
+# metadata, the destination of the push this script performs, a trace target or any derived
+# write root (including every pre-existing symlink below one) is the Notes vault by any route.
+# Accepted limits: see tests/vibeloop-measure-notes-guard.test.sh header.
+# Repository redirection is cleared. GIT_CONFIG_COUNT/KEY/VALUE, GIT_TRACE* and trace2 config
+# are NOT cleared for the real operations (non-vault runs keep their environment); probes get
+# a private environment instead: no GIT_CONFIG (git config only), trace2 forced off by env
+# (config-file trace2 targets cannot be overridden with -c, only by env), no optional locks.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+_nv_env=(-u GIT_CONFIG); for _nv_k in $(compgen -e | grep -E '^GIT_TRACE[A-Z0-9_]*$'); do _nv_env+=(-u "$_nv_k"); done
+_nv_env+=(GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0)
+_nv_g() { env "${_nv_env[@]}" git --no-optional-locks "$@"; }
 _nv_rp() { realpath -m -- "$1" 2>/dev/null || printf '%s' "$1"; }   # symlinks resolved on the longest existing prefix
 _nv_in() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }           # $1 equals or lies under $2
 _nv_id() { stat -Lc '%d:%i' -- "$1" 2>/dev/null; }
@@ -206,23 +211,72 @@ for _nv_v in "$HOME/Notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}" "$HOME/rep
 done
 _nv_hit() { local r; for r in "${_nv_roots[@]}"; do _nv_in "$1" "$r" && return 0; done; return 1; }
 _nv_hitid() { local i; [ -n "$1" ] || return 1; for i in "${_nv_ids[@]}"; do [ "$(_nv_id "$1")" = "$i" ] && return 0; done; return 1; }
-_nv_repo() { # $1=label $2=path: git dir/common dir/work tree (symlinks resolved) must not be, or lie in, a vault
+_nv_nice=(); command -v ionice >/dev/null 2>&1 && _nv_nice+=(ionice -c3); command -v nice >/dev/null 2>&1 && _nv_nice+=(nice -n19)
+_nv_walked=()
+_nv_tree() { # $1=label $2=dir: the dir and EVERY existing symlink below it (any depth) must not resolve into a vault
+  local r l ls=() w; r="$(_nv_rp "$2")"; _nv_hit "$r" && _nv_refuse "$1"; _nv_hitid "$r" && _nv_refuse "$1"
+  [ -d "$r" ] || return 0
+  for w in "${_nv_walked[@]}"; do _nv_in "$r" "$w" && return 0; done; _nv_walked+=("$r")
+  mapfile -d '' -t ls < <(timeout 60 "${_nv_nice[@]}" find -P "$r" -type l -print0 2>/dev/null; [ $? -eq 124 ] && printf 'NV-TIMEOUT\0')
+  for l in "${ls[@]}"; do
+    [ "$l" = NV-TIMEOUT ] && _nv_refuse "$1 (symlink scan exceeded 60s; refusing unverified tree)"
+    _nv_hit "$(_nv_rp "$l")" && _nv_refuse "symlink $l below $1"; _nv_hitid "$l" && _nv_refuse "symlink $l below $1"
+  done
+}
+_nv_repo() { # $1=label $2=path: git dir/common dir/work tree and everything below the git dirs must not be, or lie in, a vault
   _nv_meta "$2"
   for _nv_x in "$_nv_gd" "$_nv_cd" "$_nv_tl"; do [ -n "$_nv_x" ] && _nv_hit "$_nv_x" && _nv_refuse "$1 (git metadata/work tree)"; done
   _nv_hitid "$_nv_gd" && _nv_refuse "$1 (git dir)"; _nv_hitid "$_nv_cd" && _nv_refuse "$1 (git common dir)"
+  [ -n "$_nv_gd" ] && _nv_tree "$1 git dir" "$_nv_gd"; [ -n "$_nv_cd" ] && _nv_tree "$1 git common dir" "$_nv_cd"
 }
-_nv_pushdest() { # PRD_DIR only (CRATE is never pushed): the remote a plain `git push` really uses, as a path
-  local d top br r u us=() k
+_nv_tv() { # $1=label $2=trace target value: a trace file the real operation would write must not be in a vault
+  local v="$2" c; case "$v" in ""|0|1|2|3|4|5|6|7|8|9|true|false|yes|no|on|off) return;; esac
+  v="${v#af_unix:}"; v="${v#stream:}"; v="${v#dgram:}"
+  for c in "$v" "$PRD_DIR/$v" "$CRATE/$v"; do _nv_hit "$(_nv_rp "$c")" && _nv_refuse "$1 trace target"; done
+}
+_nv_trace() { # GIT_TRACE* env, trace2.* config (system/global/repo, includes followed) and injected GIT_CONFIG_KEY_n
+  local k rec key n kv vv a
+  for k in $(compgen -e | grep -E '^GIT_TRACE[A-Z0-9_]*$'); do _nv_tv "$k" "${!k}"; done
+  for ((n = 0; n < ${GIT_CONFIG_COUNT:-0}; n++)); do kv="GIT_CONFIG_KEY_$n"; vv="GIT_CONFIG_VALUE_$n"
+    case "${!kv:-}" in [Tt][Rr][Aa][Cc][Ee]2.*[Tt]arget) _nv_tv "GIT_CONFIG_KEY_$n" "${!vv:-}";; esac; done
+  for a in "--system|$HOME" "--global|$HOME" "--local|$PRD_DIR" "--local|$CRATE"; do
+    _nv_a="${a#*|}"
+    if [ "${a%%|*}" = --local ]; then _nv_meta "$_nv_a"; [ -n "$_nv_gd" ] || continue; fi
+    while IFS= read -r -d '' rec; do _nv_tv "trace2 config" "${rec#*$'\n'}"
+    done < <(_nv_g -C "$_nv_a" config "${a%%|*}" --includes -z --get-regexp '^trace2\.(normal|event|perf)target$' 2>/dev/null)
+  done
+}
+_nv_rewrite() { # $1=repo dir $2=raw url -> url after git's own rewriting for a push: pushInsteadOf (longest prefix), else insteadOf
+  local u="$2" rec key val base best bl mode
+  for mode in pushinsteadof insteadof; do
+    best=; bl=0
+    while IFS= read -r -d '' rec; do
+      key="${rec%%$'\n'*}"; val="${rec#*$'\n'}"; case "$key" in url.*."$mode") ;; *) continue;; esac
+      base="${key#url.}"; base="${base%."$mode"}"
+      [ -n "$val" ] && [ "${u#"$val"}" != "$u" ] && [ "${#val}" -gt "$bl" ] && { bl="${#val}"; best="$base"; }
+    done < <(_nv_g -C "$1" config -z --get-regexp '^url\..*\.(pushinsteadof|insteadof)$' 2>/dev/null)
+    [ -n "$best" ] && { printf '%s' "$best${u:$bl}"; return; }
+  done
+  printf '%s' "$u"
+}
+_nv_pushdest() { # PRD_DIR only (CRATE is never pushed; fetch/pull only read their remote): the destination of the plain `git push`
+  local d top br r u us=() rs=() k
   _nv_meta "$PRD_DIR"; d="$_nv_a"; top="$_nv_tl"; [ -n "$top" ] || return 0
   br="$(_nv_g -C "$d" symbolic-ref -q --short HEAD 2>/dev/null)"
   r=; [ -n "$br" ] && r="$(_nv_g -C "$d" config --get "branch.$br.pushRemote" 2>/dev/null)"
   [ -n "$r" ] || r="$(_nv_g -C "$d" config --get remote.pushDefault 2>/dev/null)"
   [ -n "$r" ] || { [ -n "$br" ] && r="$(_nv_g -C "$d" config --get "branch.$br.remote" 2>/dev/null)"; }
-  [ -n "$r" ] || r=origin
-  mapfile -t us < <(_nv_g -C "$d" remote get-url --push --all "$r" 2>/dev/null || _nv_g -C "$d" ls-remote --get-url "$r" 2>/dev/null)
+  mapfile -t rs < <(_nv_g -C "$d" remote 2>/dev/null)
+  if [ -z "$r" ]; then
+    for k in "${rs[@]}"; do [ "$k" = origin ] && r=origin; done
+    [ -n "$r" ] || { [ "${#rs[@]}" -eq 1 ] && r="${rs[0]}"; }; [ -n "$r" ] || r=origin
+  fi
+  r_is_name=0; for k in "${rs[@]}"; do [ "$k" = "$r" ] && r_is_name=1; done
+  if [ "$r_is_name" = 1 ]; then mapfile -t us < <(_nv_g -C "$d" remote get-url --push --all "$r" 2>/dev/null)
+  else us=("$(_nv_rewrite "$d" "$r")"); fi
   for u in "${us[@]}"; do
     case "$u" in
-      file://*) u="${u#file://}"; case "$u" in localhost/*) u="${u#localhost}";; /*) ;; *) continue;; esac
+      file://*) u="${u#file://}"; case "$u" in */*) u="/${u#*/}";; *) continue;; esac       # any authority means the local path
                 u="${u//\\/\\\\}"; u="$(printf '%b' "${u//%/\\x}")";;                       # percent-decode
       *://*) continue;;                                                                      # network URL
     esac
@@ -243,7 +297,12 @@ if [ "${#_nv_roots[@]}" -gt 0 ]; then
       "$_nv_lock" "$(dirname "$_nv_lock")" "$ROLLED_BACK_STATE" "$(dirname "$ROLLED_BACK_STATE")"; do
     _nv_hit "$(_nv_rp "$_nv_p")" && _nv_refuse "derived write path $_nv_p"
   done
-  _nv_repo PRD_DIR "$PRD_DIR"; _nv_repo CRATE "$CRATE"; _nv_pushdest
+  _nv_repo PRD_DIR "$PRD_DIR"; _nv_repo CRATE "$CRATE"; _nv_pushdest; _nv_trace
+  # descendant symlinks, any depth, below every directory the script or its libs write into
+  for _nv_p in "$PRD_DIR" "$CRATE" "$WORK_EVD" "$(dirname "$LOG")" "$SYN/runs" "$_nv_cfg" "$HOME/.cache/vibeloop" "$HOME/.cache/vibeloop-build" \
+      "$(dirname "$_nv_lock")" "$(dirname "$ROLLED_BACK_STATE")" "$(cargo_target_root)"/vibeloop-build-*; do
+    [ -e "$_nv_p" ] || [ -L "$_nv_p" ] && _nv_tree "write dir $_nv_p" "$_nv_p"
+  done
 fi
 mkdir -p "$WORK_EVD"
 # <<< A1296 NOTES GUARD

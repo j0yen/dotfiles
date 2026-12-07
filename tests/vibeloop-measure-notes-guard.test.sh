@@ -18,6 +18,11 @@
 #    the resolved work-tree and push-URL checks, not by auditing config sources.
 #  - mcphost-explore-run.sh (a different script, outside this PR's one-file scope) is not
 #    changed; the same push-destination check should be applied there separately.
+#  - fetch/pull remotes are NOT checked: they only read their source (a vault-origin CRATE clone is legitimate);
+#    only the push destination of PRD_DIR is. The script always pushes PRD_DIR, so no skip condition exists.
+#  - symlink scan is bounded to 60s per tree and refuses an unverified tree on timeout (fail closed).
+#  - trace2 config targets cannot be neutralised with -c; probes use env GIT_TRACE2*=0, real runs keep their env.
+#  - git ignores trace2 targets injected through GIT_CONFIG_COUNT (verified), so only file-based trace2 config is a route.
 #  - the guard clears GIT_DIR/GIT_WORK_TREE/GIT_TRACE*/... for the whole run (intended: git -C is honest).
 #  - EVD/LATEST symlinked into the vault: only the guard side is tested (the write needs a fully
 #    successful measure run, not reproducible with stubs).
@@ -40,7 +45,7 @@ fp() { if [ -f "$1" ]; then sha256sum < "$1"; elif [ -e "$1" ]; then echo dir; e
 setup_home() { # $1=case name; sets H, CALLS, VAULT, CASE, ENVARGS=(), XP/XV/XR=()
   CASE="$1"; rm -rf -- "${T:?}/${1:?}"; H="$T/$1/home"; mkdir -p "$H/.local/bin" "$H/brain/journal" "$H/.config/vibeloop" "$H/repos/mcphost-deploy"
   mkrepo "$H/Notes"; mkrepo "$H/Documents/PRDs"; mkrepo "$H/wintermute/mcphost"; mkrepo "$H/repos/synthorg"
-  VAULT="$H/Notes"; ENVARGS=(); XP=(); XV=(); XR=(); XD=(); XM=(); CALLS="$T/$1/git-calls"; MK="$T/$1/mkdirs"; : > "$CALLS"; : > "$MK"
+  VAULT="$H/Notes"; ENVARGS=(); XP=(); XV=(); XR=(); XD=(); XM=(); XC=(); CALLS="$T/$1/git-calls"; MK="$T/$1/mkdirs"; : > "$CALLS"; : > "$MK"
   cat > "$H/.local/bin/git" <<STUB
 #!/usr/bin/env bash
 a=("\$@"); d=.; v=
@@ -52,12 +57,12 @@ STUB
   printf '#!/usr/bin/env bash\necho "{\\"version\\":\\"1.2.3\\"}"\n' > "$H/.local/bin/curl"
   cat > "$H/.local/bin/uv" <<STUB
 #!/usr/bin/env bash
-if [ "\$*" = "run mcphost-deploy doctor --host mcphost-1" ] && [ -f "$H/doctor-ok" ]; then echo "main=abc last_pass=abc deployed=abc drift=none"; exit 0; fi
+if [ "\$*" = "run mcphost-deploy doctor --host mcphost-1" ] && [ -f "$H/doctor-ok" ]; then if [ -s "$H/doctor-ok" ]; then cat "$H/doctor-ok"; else echo "main=abc last_pass=abc deployed=abc drift=none"; fi; exit 0; fi
 exit 1
 STUB
   printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$H/.local/bin/timeout"
   for c in systemctl nats; do printf '#!/usr/bin/env bash\nexit 1\n' > "$H/.local/bin/$c"; done
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = build ]; then mkdir -p "${CARGO_TARGET_DIR:-t}/release"; : > "${CARGO_TARGET_DIR:-t}/release/mcphost"; fi\nexit 0\n' > "$H/.local/bin/cargo"
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = build ]; then d="${CARGO_TARGET_DIR:-t}/release"; mkdir -p "$d"; printf "#!/bin/sh\\necho mcphost 0.1.0\\n" > "$d/mcphost"; chmod +x "$d/mcphost"; fi\nexit 0\n' > "$H/.local/bin/cargo"
   printf '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in -*) ;; *) echo "mkdir|$(realpath -m -- "$a")" >> "%s";; esac; done\nexec /usr/bin/mkdir "$@"\n' "$MK" > "$H/.local/bin/mkdir"
   chmod +x "$H/.local/bin/"*
 }
@@ -68,7 +73,7 @@ mk_origin() { mk_bare "$H/Documents/PRDs"; git -C "$H/Documents/PRDs" remote add
 pushcfg() { git -C "$H/Documents/PRDs" checkout -q -b review; git -C "$H/Documents/PRDs" config push.default current; }
 run() { env -i HOME="$H" PATH=/usr/bin:/bin TERM=dumb "${ENVARGS[@]}" bash "$1" >"$T/out" 2>"$T/err"; }
 # vault_hits <calls> <vault> [verb-regex]: recorded WRITE calls (never tag -l / rev-parse / config) resolved to the vault
-vault_hits() { awk -F'|' -v V="$2" -v R="${3:-^(pull|fetch|add|commit|push|worktree|checkout|merge|reset)$}" '$1 ~ R && (index($2,V)==1 || index($4,V)==1 || index($5,V)==1 || $3==V"/.git"){n++} END{print n+0}' "$1"; }
+vault_hits() { awk -F'|' -v V="$2" -v R="${3:-^(pull|fetch|add|commit|push|worktree|checkout|merge|reset)$}" 'function inv(p){return p==V||index(p,V"/")==1} $1 ~ R && (inv($2)||inv($4)||inv($5)||$3==V"/.git"||index($3,V"/")==1){n++} END{print n+0}' "$1"; }
 anywrites() { grep -cE '^(pull|fetch|add|commit|push)\|' "$CALLS"; }
 
 REAL="$here/.local/bin/vibeloop-measure.sh"
@@ -79,6 +84,9 @@ ok "grep -q 'A1296 NOTES GUARD' '$REAL' && ! grep -q 'NOTES GUARD\|_nv_' '$MUT' 
 # the oracle itself: read-only listings and unrelated writes never count; vault writes do
 printf 'tag|/x/vault|/x/vault/.git|/x/vault|\nrev-parse|/x/vault|/x/vault/.git|/x/vault|\nfetch|/x/crate|/x/crate/.git|/x/crate|\npull|/x/prd|/x/prd/.git|/x/prd|\n' > "$T/syn"
 ok "[ \$(vault_hits '$T/syn' /x/vault) -eq 0 ]" "oracle: tag -l / rev-parse on the vault and writes elsewhere are not vault writes"
+printf 'pull|/x/vault-archive|/x/vault-archive/.git|/x/vault-archive|/x/vault-archive\nfetch|/x/vault-archive/sub|/x/vault-archive/.git|/x/vault-archive/sub|\n' > "$T/syn"
+ok "[ \$(vault_hits '$T/syn' /x/vault) -eq 0 ]" "oracle: a path-prefix sibling (/x/vault-archive) is not the vault"
+printf 'pull|/x/vault/sub|/x/prd/.git|/x/prd|\n' > "$T/syn"; ok "[ \$(vault_hits '$T/syn' /x/vault) -eq 1 ]" "oracle: a real descendant (/x/vault/sub) counts"
 printf 'pull|/x/prd|/x/vault/.git|/x/prd|\n' > "$T/syn"; ok "[ \$(vault_hits '$T/syn' /x/vault) -eq 1 ]" "oracle: a write whose common dir is the vault counts"
 
 # ---- known-bad cases. Each c_<n> preps the CURRENT fresh home and sets ENVARGS and its expected vault effect:
@@ -127,6 +135,18 @@ c_pushinstead(){ pushcfg; git -C "$H/Documents/PRDs" remote add origin https://e
 c_pushpinstead(){ pushcfg; git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" config branch.review.remote origin; git -C "$H/Documents/PRDs" config "url.$H/Notes.pushInsteadOf" https://example.invalid/x.git; XR=(refs/heads/review); }
 c_pushdefault(){ pushcfg; git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" remote add v "$H/Notes"; git -C "$H/Documents/PRDs" config remote.pushDefault v; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
 
+c_btrdesc()  { local sha; sha="$(git -C "$H/wintermute/mcphost" rev-parse HEAD)"; git -C "$H/wintermute/mcphost" tag v0.1.0; printf 'main=%s last_pass=%s deployed=oldsha drift=1\n' "$sha" "$sha" > "$H/doctor-ok"
+  mkdir -p "$H/ctr" "$H/Notes/build"; ln -s "$H/Notes/build" "$H/ctr/vibeloop-build-0.1.0"; ENVARGS=(BUILD_TARGET_ROOT="$H/ctr"); XP=("$H/Notes/build/release/mcphost"); }
+c_objsym()   { mkdir -p "$H/Notes/objs"; mv "$H/Documents/PRDs/.git/objects" "$H/Notes/objs/o"; ln -s "$H/Notes/objs/o" "$H/Documents/PRDs/.git/objects"; XC=("$H/Notes/objs"); }
+c_pushsole() { pushcfg; git -C "$H/Documents/PRDs" remote add vault "$H/Notes"; XR=(refs/heads/review); }
+c_pushrawpi(){ pushcfg; git -C "$H/Documents/PRDs" config branch.review.pushRemote https://example.invalid/x.git; git -C "$H/Documents/PRDs" config "url.$H/Notes.pushInsteadOf" https://example.invalid/x.git; XR=(refs/heads/review); }
+c_pushrawio(){ pushcfg; git -C "$H/Documents/PRDs" config branch.review.pushRemote https://example.invalid/x.git; git -C "$H/Documents/PRDs" config "url.$H/Notes.insteadOf" https://example.invalid/x.git; XR=(refs/heads/review); }
+c_pushauth() { pushcfg; git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" config remote.origin.pushurl "file://example.invalid$H/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+c_gitcfgenv(){ pushcfg; git -C "$H/Documents/PRDs" remote add safe "$T/$CASE/safe.git"; git init -q --bare "$T/$CASE/safe.git"; git -C "$H/Documents/PRDs" remote add origin "$H/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin
+  printf '[branch "review"]\n\tpushRemote = safe\n' > "$H/other.cfg"; ENVARGS=(GIT_CONFIG="$H/other.cfg"); XR=(refs/heads/review); }
+c_trace2cfg(){ printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/.gitconfig"; XP=("$H/Notes/trace.json"); }
+c_trace2inc(){ printf '[trace2]\n\tperfTarget = %s\n' "$H/Notes/perf.txt" > "$H/inc.cfg"; printf '[include]\n\tpath = %s\n' "$H/inc.cfg" > "$H/.gitconfig"; XP=("$H/Notes/perf.txt"); }
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -134,7 +154,7 @@ m_btr()      { ( export HOME="$H" PATH="$H/.local/bin:/usr/bin:/bin" BUILD_TARGE
 
 # badcase <name>: guarded run on one fresh home, mutant on a second fresh home built by the same prep
 badcase() {
-  local n="$1" before after p b a ref pre=() i
+  local n="$1" before after p b a ref pre=() cnt=() i
   setup_home "$n"; "c_$n"; before="$(snap "$VAULT")"
   run "$REAL"; local rc=$?; after="$(snap "$VAULT")"
   ok "[ $rc -eq 78 ]" "$n: guarded run refuses with exit 78 (rc=$rc)"
@@ -143,19 +163,20 @@ badcase() {
   ok "[ \$(vault_hits '$CALLS' '$VAULT') -eq 0 ] && [ \$(anywrites) -eq 0 ]" "$n: no git write call at all before the refusal"
   ok "[ -z \"\$(find '$H/brain/' -name '*.log' 2>/dev/null)\" ] || [ '$n' = logsym ]" "$n: no log line written before the decision"
   setup_home "$n-mut"; "c_$n"
-  for p in "${XP[@]}" "${XD[@]}"; do pre+=("$(fp "$p")"); done; before="$(snap "$VAULT")"
+  for p in "${XP[@]}" "${XD[@]}"; do pre+=("$(fp "$p")"); done; for p in "${XC[@]}"; do cnt+=("$(find "$p" -type f | wc -l)"); done; before="$(snap "$VAULT")"
   if declare -F "m_$n" >/dev/null; then "m_$n"; else run "$MUT"; fi
   after="$(snap "$VAULT")"; i=0
   ok "[ \"\$before\" != \"\$after\" ] || [ \$(vault_hits '$CALLS' '$VAULT') -gt 0 ] || grep -q '^mkdir|$VAULT/' '$MK'" "$n: MUTANT changed its own vault ($VAULT)"
   for p in "${XP[@]}"; do ok "[ \"\$(fp '$p')\" != '${pre[$i]}' ]" "$n: MUTANT wrote exactly ${p#$T/}"; i=$((i+1)); done
   for p in "${XD[@]}"; do ok "[ ! -e '$p' ]" "$n: MUTANT removed exactly ${p#$T/}"; i=$((i+1)); done
   for p in "${XV[@]}"; do ok "[ \$(vault_hits '$CALLS' '$VAULT' '^$p\$') -gt 0 ]" "$n: MUTANT recorded a $p resolved to the vault"; done
+  for p in "${XC[@]}"; do ok "[ \$(find '$p' -type f | wc -l) -gt ${cnt[0]:-0} ]" "$n: MUTANT added files under ${p#$T/}"; done
   for p in "${XM[@]}"; do ok "grep -q '^mkdir|$p' '$MK'" "$n: MUTANT's mkdir resolved to ${p#$T/}"; done
   for ref in "${XR[@]}"; do ok "git -C '$VAULT' rev-parse -q --verify $ref >/dev/null" "$n: MUTANT's push created $ref in the vault"; done
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -166,7 +187,7 @@ ok "[ $rc -eq 78 ] && grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Note
 setup_home trace; ENVARGS=(DREAM_PRD_DIR="$H/Notes" GIT_TRACE="$H/Notes/trace.out" GIT_TRACE2="$H/Notes/trace2.out" GIT_TRACE2_EVENT="$H/Notes/t3.out" GIT_TRACE_SETUP="$H/Notes/t4.out"); b="$(snap "$H/Notes")"; run "$REAL"; rc=$?
 ok "[ $rc -eq 78 ] && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ ! -e '$H/Notes/trace.out' ]" "trace: GIT_TRACE* into the vault: guard refuses and its probes write no trace file"
 setup_home trace-mut; ENVARGS=(GIT_TRACE="$H/Notes/trace.out"); run "$MUT"; ok "[ -s '$H/Notes/trace.out' ]" "trace: MUTANT (no unset) lets git write a trace file into the vault"
-setup_home trace-ok; ENVARGS=(GIT_TRACE="$H/Documents/trace.out"); run "$REAL"; ok "[ ! -e '$H/Documents/trace.out' ] && grep -q '^pull|' '$CALLS'" "trace: safe run clears GIT_TRACE and still reaches its pull"
+setup_home trace-ok; ENVARGS=(GIT_TRACE="$H/Documents/trace.out"); run "$REAL"; ok "[ -s '$H/Documents/trace.out' ] && grep -q '^pull|' '$CALLS' && ! grep -q REFUSED '$T/err'" "trace: a safe GIT_TRACE target is left untouched for the real operations (non-vault run unchanged)"
 
 # ---- push route proof: an implicit push from the PRD repo creates a ref in the vault (so the refusals matter) ----
 setup_home ctl; c_pushpath; git -C "$H/Documents/PRDs" push -q 2>/dev/null
@@ -199,6 +220,15 @@ ok "[ $rc -eq 0 ] && ! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Not
 setup_home ok9; mk_bare "$H/Documents/PRDs"; git clone -q "$BARE" "$H/extok"; ENVARGS=(DREAM_PRD_DIR="$H/extok/sub"); mkdir -p "$H/extok/sub"; run "$REAL"
 ok "! grep -q REFUSED '$T/err' && grep -q '^pull|$H/extok/sub|' '$CALLS'" "PRD_DIR as a subdirectory of a safe checkout (safe remote): not refused"
 setup_home ok10; touch "$H/doctor-ok"; run "$REAL"; ok "! grep -q REFUSED '$T/err' && [ -s '$H/.config/vibeloop/harness-probe-last' ]" "safe run reaches the harness-probe branch and writes its own probe marker"
+
+setup_home okcfg; for k in user.name user.email; do git -C "$H/Documents/PRDs" config --unset $k; done; ENVARGS=(GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=injected GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=i@x); run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$(git -C '$H/Documents/PRDs' log -1 --format=%an)\" = injected ] && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md'" "injected GIT_CONFIG_COUNT identity is kept: the ledger commit is made as the injected author"
+setup_home okraw; pushcfg; git -C "$H/Documents/PRDs" config branch.review.pushRemote https://example.invalid/x.git; run "$REAL"; ok "! grep -q REFUSED '$T/err' && grep -q '^commit|$H/Documents/PRDs|' '$CALLS'" "raw pushRemote URL without rewriting passes"
+setup_home okraw2; pushcfg; git -C "$H/Documents/PRDs" config branch.review.pushRemote https://example.invalid/x.git; mkrepo "$H/elsewhere"; git -C "$H/Documents/PRDs" config "url.$H/elsewhere.pushInsteadOf" https://example.invalid/x.git; run "$REAL"; ok "! grep -q REFUSED '$T/err'" "pushInsteadOf rewriting to a non-vault path passes"
+setup_home oksole; pushcfg; git init -q --bare "$H/sole.git"; git -C "$H/Documents/PRDs" remote add only "$H/sole.git"; run "$REAL"; ok "! grep -q REFUSED '$T/err' && git -C '$H/sole.git' rev-parse -q --verify refs/heads/review >/dev/null" "sole non-vault remote: not refused and the script's push reaches it"
+setup_home oklink; mkdir -p "$H/elsewhere2"; ln -s "$H/elsewhere2" "$H/Documents/PRDs/evidence"; mkdir -p "$H/ctr2/x"; ln -s "$H/elsewhere2" "$H/ctr2/vibeloop-build-9.9.9"; ENVARGS=(BUILD_TARGET_ROOT="$H/ctr2"); run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ -d '$H/elsewhere2/mcp-host/measure' ]" "symlinks below write roots that point outside every vault are not refused (written through unchanged)"
+setup_home oktrace2; printf '[trace2]\n\teventTarget = %s\n' "$H/trace-safe.json" > "$H/.gitconfig"; run "$REAL"; ok "! grep -q REFUSED '$T/err' && [ -s '$H/trace-safe.json' ]" "safe trace2 config target is left alone: the real operations still write it"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]
