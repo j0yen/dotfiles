@@ -1290,81 +1290,34 @@ F
   grep -qF 'The merge gate admits only the one attached log whose CMD equals the suite above, run at the PR head on a clean tree; never wm-verify-run a cat/echo/printf/tee of an existing log, a script you wrote that replays one, or a self-written pass line. Attach only logs at the PR head with DIRTY=0 and no expected FAIL lines; cite mutation logs by path + sha256 in the bundle.' "$D/prompt.md" \
     && ! grep -q 'checks\.sh' "$D/prompt.md" && [ "$(grep -c 'wm-verify-run' "$D/prompt.md")" -ge 2 ] && [ "$(grep -c '^   cd \$d/repo && ~/.local/bin/wm-verify-run ' "$D/prompt.md")" = 1 ]; chk "vtg1 (v9): the rendered prompt states the no-replay sentence verbatim, keeps ONE wm-verify-run {{SUITE_Q}} call, and has no hand-written checks.sh advice" $?
   # ---- unit timeout + kill guard (TKG) ----
-  # fail-closed detection by PARSED command position over EVERY command of launch.sh (not only the last exec line). tkg_wrapped FILE exits 0 = a timeout wrapper precedes a claude
-  # command, 1 = clean (every claude command is a bare `exec <claude> -p ...`), 2 = unparseable or unrecognized shape (callers treat anything but 1 as a FAIL). Method: join
-  # backslash continuations, shell-word-split each logical line (python shlex with punctuation tokens), split at ; & | ( ), take each command that carries a `-p` word as a claude command and
-  # check ALL words before the executable (basename `timeout`, whatever env/nice/ionice/stdbuf/setsid prefix, option, quoted or unquoted duration/signal; a prefix word holding a quoted
-  # sub-command is re-parsed); a claude command whose prefix is not exactly `exec` and holds no timeout word, a non-claude command whose command word is timeout, a parse error and a file with no claude command are all 2.
-  tkg_wrapped() { python3 -I -c '
-import os, re, shlex, sys
-PUNCT = set(";&|()")
-def words(line):
-    lx = shlex.shlex(line, posix=True, punctuation_chars=True); lx.whitespace_split = True; lx.commenters = "#"
-    return list(lx)
-def cmds(line):
-    cur = []
-    for t in words(line):
-        if t and set(t) <= PUNCT:
-            if cur: yield cur
-            cur = []
-        else:
-            cur.append(t)
-    if cur: yield cur
-def has_timeout(ws, depth=0):
-    for t in ws:
-        if os.path.basename(t) == "timeout": return True
-        if depth < 3 and re.search(r"\s", t):
-            try:
-                if has_timeout(words(t), depth + 1): return True
-            except ValueError: raise
-    return False
-try:
-    text = open(sys.argv[1]).read().replace("\\\n", " ")
-    claude = 0; wrapped = False; odd = False
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"): continue
-        for c in cmds(line):
-            if "-p" in c:
-                i = c.index("-p")
-                if i == 0: odd = True; continue
-                claude += 1
-                pre = c[:i - 1]
-                if has_timeout(pre): wrapped = True
-                elif pre != ["exec"]: odd = True
-            else:
-                j = 0
-                while j < len(c) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", c[j]) or os.path.basename(c[j]) in ("exec", "env", "nice", "ionice", "stdbuf", "setsid", "nohup", "command", "time") or c[j].startswith("-")):
-                    j += 1
-                if j < len(c) and os.path.basename(c[j]) == "timeout": odd = True
-except Exception:
-    sys.exit(2)
-sys.exit(0 if wrapped else (2 if (odd or claude == 0) else 1))' "$1"; }
-  tkgx=$(grep '^exec ' "$D/launch.sh" | tail -n1); tkgd="$T/tkgm"; mkdir -p "$tkgd"; tkgok=0; tkgh="$(grep -v '^exec ' "$D/launch.sh")"; tkgr="${tkgx#exec }"
-  tkgexp() {  # tkgexp <want rc> <label> <file>
-    tkg_wrapped "$3"; local rc=$?; [ "$rc" = "$1" ] || { tkgok=1; echo "  detector: $2 rc=$rc want $1" >&2; }; }
-  for wr in '/usr/bin/timeout 60' '/usr/bin/timeout "2400"' 'env timeout -k 5 60' 'timeout 60' 'timeout --foreground -k 5 "$TO"' 'env FOO=1 /usr/bin/timeout -s KILL 10' "'timeout' 30" 'nice -n 5 ionice -c3 stdbuf -oL setsid /usr/bin/timeout --signal=TERM 99' 'env -i nice timeout -k 5 -s 9 "60"'; do
-    printf '%s\nexec %s %s\n' "$tkgh" "$wr" "$tkgr" >"$tkgd/m.sh"; tkgexp 0 "wrapper $wr" "$tkgd/m.sh"
+  # The invariant is the ORIGINAL one: launch.sh contains no word `timeout` at all (shape-independent, no parsing). The only defect of that assertion was a false positive: the runner puts the
+  # test name (aide-verifier-timeout-kill) into every path under TMPDIR/HOME, and launch.sh embeds the state dir, the oauth conf and the claude path. So the known path prefixes are replaced by a
+  # fixed placeholder (longest first: state dir, selftest temp root, HOME, TMPDIR) and the bare-word grep then runs unchanged on what is left.
+  tkg_nowrap() { local f=$1 c p; shift; c=$(<"$f") || return 2; for p in "$@"; do [ -n "$p" ] && c=${c//"$p"/@PATH@}; done; ! printf '%s\n' "$c" | grep -q 'timeout'; }
+  tkg_chk() { tkg_nowrap "$1" "$D" "$T" "${HOME:-}" "${TMPDIR:-}"; }
+  tkgd="$T/tkgm"; mkdir -p "$tkgd"; tkgok=0; tkgh="$(grep -v '^exec ' "$D/launch.sh")"; tkgr="$(grep '^exec ' "$D/launch.sh" | tail -n1)"; tkgr="${tkgr#exec }"
+  tkgbad() { tkg_chk "$2" && { tkgok=1; echo "  detector missed: $1" >&2; }; return 0; }   # a mutant that is NOT detected is a selftest failure
+  for wr in '/usr/bin/timeout 60' '/usr/bin/timeout "2400"' 'env timeout -k 5 60' 'timeout 60' 'timeout --foreground -k 5 "$TO"' 'nice -n 5 /usr/bin/timeout 60' 'nice -n 5 ionice -c3 stdbuf -oL setsid /usr/bin/timeout --signal=TERM 99'; do
+    printf '%s\nexec %s %s\n' "$tkgh" "$wr" "$tkgr" >"$tkgd/m.sh"; tkgbad "wrapper $wr" "$tkgd/m.sh"
   done
-  printf '%s\nexec /usr/bin/timeout 60 %s\nexec %s\n' "$tkgh" "$tkgr" "$tkgr" >"$tkgd/m.sh"; tkgexp 0 "effective wrapper then an unreachable clean exec" "$tkgd/m.sh"
-  printf '%s\nexec /usr/bin/timeout 60 %s\nexit 0\nexec %s\n' "$tkgh" "$tkgr" "$tkgr" >"$tkgd/m.sh"; tkgexp 0 "wrapper on a non-last exec line" "$tkgd/m.sh"
-  printf '%s\nexec /usr/bin/timeout 60 \\\n   %s\n' "$tkgh" "$tkgr" >"$tkgd/m.sh"; tkgexp 0 "backslash-continued wrapper" "$tkgd/m.sh"
-  printf '%s\nif true; then /usr/bin/timeout 60 %s; fi\n' "$tkgh" "$tkgr" >"$tkgd/m.sh"; tkgexp 0 "wrapper inside an if/compound line" "$tkgd/m.sh"
-  printf '%s\nexec "unterminated %s\n' "$tkgh" "$tkgr" >"$tkgd/g.sh"; tkgexp 2 "garbage (unterminated quote)" "$tkgd/g.sh"
-  printf '%s\nexec /usr/bin/timeout 60 \\\n' "$tkgh" >"$tkgd/g.sh"; tkgexp 2 "garbage (dangling continuation, no claude command)" "$tkgd/g.sh"
-  printf '#!/bin/bash\ncd /tmp\n' >"$tkgd/g.sh"; tkgexp 2 "no claude command at all" "$tkgd/g.sh"
-  printf '%s\nexec nice -n 3 %s\n' "$tkgh" "$tkgr" >"$tkgd/g.sh"; tkgexp 2 "unrecognized prefix (no timeout word)" "$tkgd/g.sh"
-  printf '%s\ntimeout 5 sleep 1\nexec %s\n' "$tkgh" "$tkgr" >"$tkgd/g.sh"; tkgexp 2 "timeout as the command word of a non-claude command" "$tkgd/g.sh"
-  # clean controls: the real launch.sh; timeout only inside directory names (claude path, cd target, --settings path)
-  tkgexp 1 "real launch.sh" "$D/launch.sh"
-  { printf '%s\ncd /x/aide-verifier-timeout-kill.1/timeout\n' "$tkgh"; printf 'exec %s\n' "$tkgr" | sed -E 's# /[^ ]*claude[^ ]*# /opt/timeout/bin/claude#; s#--settings "\$D/settings.json"#--settings /x/aide-verifier-timeout-kill.1/timeout/settings.json#'; } >"$tkgd/c.sh"
-  tkgexp 1 "clean launch.sh with timeout only in directory paths" "$tkgd/c.sh"
-  [ "$tkgok" = 0 ]; chk "TKG wrapper-detector (parsed, fail-closed): /usr/bin/timeout, quoted duration, env/nice/ionice/stdbuf/setsid prefixes, wrapper before an unreachable clean exec or on a non-last/continued/compound line are detected (0); garbage and unrecognized shapes give 2; real and timeout-directory launch.sh give 1" $?
-  { tkg_wrapped "$D/launch.sh"; [ $? = 1 ]; } && grep -q '^exec /' "$D/launch.sh" && grep -q '^timeout_s=2400$' "$D/meta"; chk "TKG timeout: default launch.sh has no timeout wrapper, meta timeout_s=2400 (informational)" $?
+  printf '%s\nexec nice -n 5 /usr/bin/timeout 60 bash -c %q\nexec %s\n' "$tkgh" "exec $tkgr" "$tkgr" >"$tkgd/m.sh"; tkgbad "nice + timeout + bash -c quoted subcommand, then an unreachable clean exec" "$tkgd/m.sh"
+  printf '%s\nexec bash -c "timeout 60 %s"\n' "$tkgh" "$tkgr" >"$tkgd/m.sh"; tkgbad "timeout only inside a quoted subcommand" "$tkgd/m.sh"
+  printf '%s\nexec /usr/bin/timeout 60 %s\nexec %s\n' "$tkgh" "$tkgr" "$tkgr" >"$tkgd/m.sh"; tkgbad "effective wrapper followed by an unreachable clean exec" "$tkgd/m.sh"
+  printf '%s\nexec /usr/bin/timeout 60 %s\nexit 0\nexec %s\n' "$tkgh" "$tkgr" "$tkgr" >"$tkgd/m.sh"; tkgbad "wrapper on a non-last line" "$tkgd/m.sh"
+  printf '%s\nexec /usr/bin/timeout 60 \\\n   %s\n' "$tkgh" "$tkgr" >"$tkgd/m.sh"; tkgbad "continued wrapper line" "$tkgd/m.sh"
+  printf '%s\nif true; then\nexec %s\n' "$tkgh" "$tkgr" | sed 's#^exec #exec timeout 5 #' >"$tkgd/m.sh"; tkgbad "malformed shell (no fi) carrying a wrapper" "$tkgd/m.sh"
+  # path false positive: the state dir itself contains the word (the test-name case) and nothing else does -> must pass; the same file with a wrapper added must still be caught
+  tkgd2="$T/timeout-test.X/av/job"; sed "s#$D#$tkgd2#g" "$D/launch.sh" >"$tkgd/p.sh"
+  { grep -q 'timeout-test' "$tkgd/p.sh" && tkg_nowrap "$tkgd/p.sh" "$tkgd2" "$T" "${HOME:-}" "${TMPDIR:-}"; } || { tkgok=1; echo "  detector: state-dir path containing timeout was flagged" >&2; }
+  { cat "$tkgd/p.sh"; printf 'exec timeout 60 %s\n' "$tkgr"; } >"$tkgd/p2.sh"; tkg_nowrap "$tkgd/p2.sh" "$tkgd2" "$T" "${HOME:-}" "${TMPDIR:-}" && { tkgok=1; echo "  detector missed: wrapper in a launch.sh with a timeout state dir" >&2; }
+  tkg_chk "$D/launch.sh" || { tkgok=1; echo "  detector: the real launch.sh was flagged" >&2; }
+  [ "$tkgok" = 0 ]; chk "TKG no-wrapper invariant (no word timeout after replacing the known path prefixes): /usr/bin/timeout, env/nice/ionice/stdbuf/setsid, quoted subcommands, non-last line, unreachable clean exec, continuation, malformed shell are all detected; a state dir containing timeout and the real launch.sh pass" $?
+  tkg_chk "$D/launch.sh" && grep -q '^exec /' "$D/launch.sh" && grep -q '^timeout_s=2400$' "$D/meta"; chk "TKG timeout: default launch.sh has no timeout wrapper, meta timeout_s=2400 (informational)" $?
   grep -qF -- '--model claude-sonnet-5-5 --effort medium --output-format json' "$D/launch.sh" && grep -q '^effort=medium$' "$D/meta"; chk "TKG effort: sonnet launch.sh carries --effort medium and meta effort=medium" $?
   out="$(L tkgo "${A[@]}" --head "$H" --model opus)"; rc=$?
   grep -qF -- '--model claude-opus-5-5 --effort high --output-format json' "$T/av/tkgo/launch.sh" && grep -q '^effort=high$' "$T/av/tkgo/meta" && [ "$rc" = 0 ]; chk "TKG effort: opus launch.sh carries --effort high and meta effort=high" $?
   out="$(L tkg5 "${A[@]}" --head "$H" --timeout 5400)"; rc=$?
-  { tkg_wrapped "$T/av/tkg5/launch.sh"; [ $? = 1 ]; } && grep -q '^timeout_s=5400$' "$T/av/tkg5/meta" && [ "$rc" = 0 ]; chk "TKG timeout: --timeout 5400 reaches meta only, launch.sh has no timeout wrapper" $?
+  tkg_chk "$T/av/tkg5/launch.sh" && grep -q '^timeout_s=5400$' "$T/av/tkg5/meta" && [ "$rc" = 0 ]; chk "TKG timeout: --timeout 5400 reaches meta only, launch.sh has no timeout wrapper" $?
   rm -f "$T/sdrun.log"; out="$(L tkg6 "${A[@]}" --head "$H" --timeout 99999)"; rc=$?
   [ "$rc" = 2 ] && [[ "$out" == *"60 to 7200"* ]] && [ ! -e "$T/sdrun.log" ] && [ ! -e "$T/av/tkg6" ]; chk "TKG timeout: --timeout 99999 -> exit 2, nothing started" $?
   out="$(L tkg7 "${A[@]}" --head "$H" --timeout 59)"; rc=$?; [ "$rc" = 2 ]; chk "TKG timeout: --timeout 59 -> exit 2" $?
