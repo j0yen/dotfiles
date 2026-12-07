@@ -23,7 +23,11 @@
 #  - symlink scan is bounded to 60s per tree and refuses an unverified tree on timeout (fail closed).
 #  - trace2 config targets cannot be neutralised with -c; probes use env GIT_TRACE2*=0, real runs keep their env.
 #  - git ignores trace2 targets injected through GIT_CONFIG_COUNT (verified), so only file-based trace2 config is a route.
-#  - the guard clears GIT_DIR/GIT_WORK_TREE/GIT_TRACE*/... for the whole run (intended: git -C is honest).
+#  - the guard clears GIT_DIR/GIT_WORK_TREE/... (repository redirection) for the whole run, intended so git -C is honest;
+#    GIT_CONFIG_*/GIT_TRACE*/trace2 are cleared or neutralised ONLY for the guard's own probes, real operations keep them.
+#  - the symlink closure covers the git dirs (+ submodule and push-destination git dirs) and the build/evidence/work dirs,
+#    not the whole work trees: a symlink to the vault elsewhere in a work tree is a reference, not a write route.
+#  - fetch/pull sources are never write targets, so a local fetch URL is not closed over.
 #  - EVD/LATEST symlinked into the vault: only the guard side is tested (the write needs a fully
 #    successful measure run, not reproducible with stubs).
 #  - paths created later under an already-checked root with a name the guard cannot know (e.g. the
@@ -43,9 +47,9 @@ snap() { { git -C "$1" rev-parse HEAD; git -C "$1" for-each-ref; git -C "$1" ref
 fp() { if [ -f "$1" ]; then sha256sum < "$1"; elif [ -e "$1" ]; then echo dir; else echo none; fi; }
 
 setup_home() { # $1=case name; sets H, CALLS, VAULT, CASE, ENVARGS=(), XP/XV/XR=()
-  CASE="$1"; rm -rf -- "${T:?}/${1:?}"; H="$T/$1/home"; mkdir -p "$H/.local/bin" "$H/brain/journal" "$H/.config/vibeloop" "$H/repos/mcphost-deploy"
+  CASE="$1"; rm -rf -- "${T:?}/${1:?}"; H="$T/$1/home"; mkdir -p "$H/.local/bin" "$H/brain/journal" "$H/.config/vibeloop" "$H/repos/mcphost-deploy" "$H/work"
   mkrepo "$H/Notes"; mkrepo "$H/Documents/PRDs"; mkrepo "$H/wintermute/mcphost"; mkrepo "$H/repos/synthorg"
-  VAULT="$H/Notes"; ENVARGS=(); XP=(); XV=(); XR=(); XD=(); XM=(); XC=(); CALLS="$T/$1/git-calls"; MK="$T/$1/mkdirs"; : > "$CALLS"; : > "$MK"
+  VAULT="$H/Notes"; ENVARGS=(); XP=(); XV=(); XR=(); XD=(); XM=(); XC=(); GO=0; CALLS="$T/$1/git-calls"; MK="$T/$1/mkdirs"; : > "$CALLS"; : > "$MK"
   cat > "$H/.local/bin/git" <<STUB
 #!/usr/bin/env bash
 a=("\$@"); d=.; v=
@@ -58,6 +62,7 @@ STUB
   cat > "$H/.local/bin/uv" <<STUB
 #!/usr/bin/env bash
 if [ "\$*" = "run mcphost-deploy doctor --host mcphost-1" ] && [ -f "$H/doctor-ok" ]; then if [ -s "$H/doctor-ok" ]; then cat "$H/doctor-ok"; else echo "main=abc last_pass=abc deployed=abc drift=none"; fi; exit 0; fi
+if [ "\$1 \$2" = "run synthorg" ]; then o=; pv=; for a in "\$@"; do [ "\$pv" = --out ] && o="\$a"; pv="\$a"; done; [ -n "\$o" ] && { mkdir -p "\$o"; echo x > "\$o/f"; }; fi
 exit 1
 STUB
   printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$H/.local/bin/timeout"
@@ -71,7 +76,7 @@ mk_bare() { # <repo> -> bare origin $T/$CASE/origin.git holding repo's main plus
   git clone -q "$O" "$W"; echo new > "$W/newfile.txt"; git -C "$W" add newfile.txt; git -C "$W" "${GI[@]}" commit -q -m n; git -C "$W" push -q origin main; BARE="$O"; }
 mk_origin() { mk_bare "$H/Documents/PRDs"; git -C "$H/Documents/PRDs" remote add origin "$BARE"; git -C "$H/Documents/PRDs" branch -q -u origin/main 2>/dev/null || git -C "$H/Documents/PRDs" fetch -q origin && git -C "$H/Documents/PRDs" branch -q -u origin/main; }
 pushcfg() { git -C "$H/Documents/PRDs" checkout -q -b review; git -C "$H/Documents/PRDs" config push.default current; }
-run() { env -i HOME="$H" PATH=/usr/bin:/bin TERM=dumb "${ENVARGS[@]}" bash "$1" >"$T/out" 2>"$T/err"; }
+run() { ( cd "$H/work" && env -i HOME="$H" PATH=/usr/bin:/bin TERM=dumb "${ENVARGS[@]}" bash "$1" >"$T/out" 2>"$T/err" ); }
 # vault_hits <calls> <vault> [verb-regex]: recorded WRITE calls (never tag -l / rev-parse / config) resolved to the vault
 vault_hits() { awk -F'|' -v V="$2" -v R="${3:-^(pull|fetch|add|commit|push|worktree|checkout|merge|reset)$}" 'function inv(p){return p==V||index(p,V"/")==1} $1 ~ R && (inv($2)||inv($4)||inv($5)||$3==V"/.git"||index($3,V"/")==1){n++} END{print n+0}' "$1"; }
 anywrites() { grep -cE '^(pull|fetch|add|commit|push)\|' "$CALLS"; }
@@ -147,6 +152,14 @@ c_gitcfgenv(){ pushcfg; git -C "$H/Documents/PRDs" remote add safe "$T/$CASE/saf
 c_trace2cfg(){ printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/.gitconfig"; XP=("$H/Notes/trace.json"); }
 c_trace2inc(){ printf '[trace2]\n\tperfTarget = %s\n' "$H/Notes/perf.txt" > "$H/inc.cfg"; printf '[include]\n\tpath = %s\n' "$H/inc.cfg" > "$H/.gitconfig"; XP=("$H/Notes/perf.txt"); }
 
+c_logsclose(){ local P="$H/Documents/PRDs"; mkdir -p "$H/Notes/lg" "$H/extlogs"; mv "$P/.git/logs" "$H/extlogs/l"; mv "$H/extlogs/l/refs/heads"/* "$H/Notes/lg/"; rm -rf -- "${H:?}/extlogs/l/refs/heads"
+  ln -s "$H/Notes/lg" "$H/extlogs/l/refs/heads"; ln -s "$H/extlogs/l" "$P/.git/logs"; XP=("$H/Notes/lg/main"); }  # a directory symlink leaves the checked tree, a deeper one comes back
+c_pushobj()  { pushcfg; git init -q --bare "$H/bare.git"; git -C "$H/Documents/PRDs" remote add bare "$H/bare.git"; mkdir -p "$H/Notes/bo"; mv "$H/bare.git/objects" "$H/Notes/bo/o"; ln -s "$H/Notes/bo/o" "$H/bare.git/objects"; XC=("$H/Notes/bo"); }
+c_trace2incif(){ GO=1; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/inc2.cfg"; printf '[includeIf "gitdir:%s/Documents/PRDs/"]\n\tpath = %s\n' "$H" "$H/inc2.cfg" > "$H/.gitconfig"; XP=("$H/Notes/trace.json"); }
+c_relwev()   { probe_ok; touch "$H/.config/vibeloop/harness-verified"; ENVARGS=(VIBELOOP_WORK_EVD="../../Notes/relwev"); XC=("$H/Notes/relwev"); }  # safe from the script cwd, the vault from `cd $SYN`
+c_subgit()   { local P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub; mk_origin
+  mv "$P/.git/modules/sub" "$H/Notes/subgit"; printf 'gitdir: %s\n' "$H/Notes/subgit" > "$P/sub/.git"; git config -f "$H/Notes/subgit/config" core.worktree "$P/sub"; git -C "$P" config fetch.recurseSubmodules yes; XP=("$H/Notes/subgit/FETCH_HEAD"); }
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -163,9 +176,10 @@ badcase() {
   ok "[ \$(vault_hits '$CALLS' '$VAULT') -eq 0 ] && [ \$(anywrites) -eq 0 ]" "$n: no git write call at all before the refusal"
   ok "[ -z \"\$(find '$H/brain/' -name '*.log' 2>/dev/null)\" ] || [ '$n' = logsym ]" "$n: no log line written before the decision"
   setup_home "$n-mut"; "c_$n"
-  for p in "${XP[@]}" "${XD[@]}"; do pre+=("$(fp "$p")"); done; for p in "${XC[@]}"; do cnt+=("$(find "$p" -type f | wc -l)"); done; before="$(snap "$VAULT")"
+  for p in "${XP[@]}" "${XD[@]}"; do pre+=("$(fp "$p")"); done; for p in "${XC[@]}"; do cnt+=("$(find "$p" -type f 2>/dev/null | wc -l)"); done; before="$(snap "$VAULT")"
   if declare -F "m_$n" >/dev/null; then "m_$n"; else run "$MUT"; fi
   after="$(snap "$VAULT")"; i=0
+  if [ "$GO" = 1 ]; then ok "[ \"\$before\" = \"\$after\" ]" "$n: guard-only: git 2.53 does not apply an includeIf-gated trace2 target at startup, so the mutant writes nothing (the guard still refuses the effective-config target conservatively)"; return; fi
   ok "[ \"\$before\" != \"\$after\" ] || [ \$(vault_hits '$CALLS' '$VAULT') -gt 0 ] || grep -q '^mkdir|$VAULT/' '$MK'" "$n: MUTANT changed its own vault ($VAULT)"
   for p in "${XP[@]}"; do ok "[ \"\$(fp '$p')\" != '${pre[$i]}' ]" "$n: MUTANT wrote exactly ${p#$T/}"; i=$((i+1)); done
   for p in "${XD[@]}"; do ok "[ ! -e '$p' ]" "$n: MUTANT removed exactly ${p#$T/}"; i=$((i+1)); done
@@ -176,7 +190,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj trace2incif relwev subgit btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -229,6 +243,18 @@ setup_home oksole; pushcfg; git init -q --bare "$H/sole.git"; git -C "$H/Documen
 setup_home oklink; mkdir -p "$H/elsewhere2"; ln -s "$H/elsewhere2" "$H/Documents/PRDs/evidence"; mkdir -p "$H/ctr2/x"; ln -s "$H/elsewhere2" "$H/ctr2/vibeloop-build-9.9.9"; ENVARGS=(BUILD_TARGET_ROOT="$H/ctr2"); run "$REAL"
 ok "! grep -q REFUSED '$T/err' && [ -d '$H/elsewhere2/mcp-host/measure' ]" "symlinks below write roots that point outside every vault are not refused (written through unchanged)"
 setup_home oktrace2; printf '[trace2]\n\teventTarget = %s\n' "$H/trace-safe.json" > "$H/.gitconfig"; run "$REAL"; ok "! grep -q REFUSED '$T/err' && [ -s '$H/trace-safe.json' ]" "safe trace2 config target is left alone: the real operations still write it"
+
+setup_home okref; ln -s "$H/Notes" "$H/Documents/PRDs/reference-notes"; b="$(snap "$H/Notes")"; run "$REAL"; rc=$?
+ok "[ $rc -eq 0 ] && ! grep -q REFUSED '$T/err' && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md' && grep -q '^commit|$H/Documents/PRDs|' '$CALLS' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ]" "a reference link to the vault outside every write path is not refused (same ledger commit, vault untouched)"
+setup_home okclose; P="$H/Documents/PRDs"; mkdir -p "$H/extlogs"; mv "$P/.git/logs" "$H/extlogs/l"; ln -s "$H/extlogs/l" "$P/.git/logs"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" "metadata directory symlink to a safe external dir: closure follows it and passes"
+setup_home oksbare; pushcfg; git init -q --bare "$H/bare.git"; git -C "$H/Documents/PRDs" remote add bare "$H/bare.git"; mkdir -p "$H/elsewhere3"; mv "$H/bare.git/objects" "$H/elsewhere3/o"; ln -s "$H/elsewhere3/o" "$H/bare.git/objects"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && git -C '$H/bare.git' rev-parse -q --verify refs/heads/review >/dev/null" "local push destination with safe symlinked objects: passes and the push lands"
+setup_home oktr2env; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/.gitconfig"; ENVARGS=(GIT_TRACE2_EVENT=0); b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q '^commit|' '$CALLS'" "trace2 config target in the vault overridden by GIT_TRACE2_EVENT=0: not refused, and git really writes nothing"
+setup_home failclosed; mkdir -p "$H/Documents/PRDs/evidence/locked"; chmod 000 "$H/Documents/PRDs/evidence/locked"; run "$REAL"; rc=$?; chmod 755 "$H/Documents/PRDs/evidence/locked"
+ok "[ $rc -eq 78 ] && grep -q 'scan failed' '$T/err' && [ \$(anywrites) -eq 0 ]" "incomplete symlink scan (unreadable directory in a write tree) fails closed before any effect"
+setup_home okrel; ENVARGS=(VIBELOOP_WORK_EVD="rel-evd"); run "$REAL"; ok "! grep -q REFUSED '$T/err' && [ -d '$H/work/rel-evd' ]" "relative WORK_EVD that is safe from every command directory: not refused"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]
