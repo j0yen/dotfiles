@@ -181,53 +181,69 @@ ROLLED_BACK_STATE="$(rolled_back_state_path)"
 # >>> A1296 NOTES GUARD
 # A1296 Notes safety. PRD_DIR/CRATE and every path derived from them are final here (env,
 # limits file and libs have run); nothing above writes anywhere (WORK_EVD's mkdir was moved
-# below this block). Refuse, to stderr only, before any write, if a git target or any derived
-# write root is the Notes vault by any route (see tests/vibeloop-measure-notes-guard.test.sh
-# header for accepted limits). Git env redirection is cleared so `git -C <target>` is honest.
+# below this block). Refuse, to stderr only, before any write, if a git target, its git
+# metadata, a PRD push destination or any derived write root is the Notes vault by any route
+# (accepted limits: see tests/vibeloop-measure-notes-guard.test.sh header). Git env
+# redirection and tracing are cleared first so `git -C <target>` is honest and probes write nothing.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
-for _nv_k in $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$'); do unset "$_nv_k"; done
-_nv_rp() { realpath -m -- "$1" 2>/dev/null || printf '%s' "$1"; }
-_nv_in() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }  # $1 equals or lies under $2
+for _nv_k in $(compgen -e | grep -E '^(GIT_CONFIG_(KEY|VALUE)_[0-9]+|GIT_TRACE[A-Z0-9_]*)$'); do unset "$_nv_k"; done
+_nv_g() { git --no-optional-locks "$@"; }
+_nv_rp() { realpath -m -- "$1" 2>/dev/null || printf '%s' "$1"; }   # symlinks resolved on the longest existing prefix
+_nv_in() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }           # $1 equals or lies under $2
 _nv_id() { stat -Lc '%d:%i' -- "$1" 2>/dev/null; }
-_nv_git() { # $1=dir -> "commondir-id|toplevel-realpath" of its nearest existing ancestor
-  local a="$1" c t
-  while [ ! -d "$a" ] && [ "$a" != / ]; do a="$(dirname "$a")"; done
-  c="$(git -C "$a" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && c="$(_nv_id "$c")" || c=
-  t="$(git -C "$a" rev-parse --show-toplevel 2>/dev/null)" && t="$(_nv_rp "$t")" || t=
-  printf '%s|%s' "$c" "$t"
+_nv_refuse() { echo "vibeloop-measure: REFUSED: $1 resolves to the Notes vault (A1296 Notes safety); no effect ran" >&2; exit 78; }
+_nv_meta() { # $1=path -> _nv_a (nearest existing dir), _nv_gd/_nv_cd/_nv_tl = real git dir, common dir, work-tree top ('' if none)
+  _nv_a="$1"; while [ ! -d "$_nv_a" ] && [ "$_nv_a" != / ]; do _nv_a="$(dirname "$_nv_a")"; done
+  _nv_gd="$(_nv_g -C "$_nv_a" rev-parse --absolute-git-dir 2>/dev/null)" && _nv_gd="$(_nv_rp "$_nv_gd")" || _nv_gd=
+  _nv_cd="$(_nv_g -C "$_nv_a" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && _nv_cd="$(_nv_rp "$_nv_cd")" || _nv_cd=
+  _nv_tl="$(_nv_g -C "$_nv_a" rev-parse --show-toplevel 2>/dev/null)" && _nv_tl="$(_nv_rp "$_nv_tl")" || _nv_tl=
 }
-_nv_roots=(); _nv_gids=()
+_nv_roots=(); _nv_ids=()
 for _nv_v in "$HOME/Notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}" "$HOME/repos/notes"; do
   [ -n "$_nv_v" ] && [ -d "$_nv_v" ] || continue
-  _nv_roots+=("$(_nv_rp "$_nv_v")"); _nv_x="$(_nv_git "$_nv_v")"; [ -n "${_nv_x%%|*}" ] && _nv_gids+=("${_nv_x%%|*}")
+  _nv_roots+=("$(_nv_rp "$_nv_v")"); _nv_meta "$_nv_v"
+  for _nv_x in "$_nv_gd" "$_nv_cd"; do [ -n "$_nv_x" ] && { _nv_roots+=("$_nv_x"); _nv_ids+=("$(_nv_id "$_nv_x")"); }; done
 done
-_nv_hit() { # $1=realpath -> 0 when it is or lies under a vault root
-  local r; for r in "${_nv_roots[@]}"; do _nv_in "$1" "$r" && return 0; done; return 1; }
-_nv_refuse() { echo "vibeloop-measure: REFUSED: $1 resolves to the Notes vault (A1296 Notes safety); no effect ran" >&2; exit 78; }
+_nv_hit() { local r; for r in "${_nv_roots[@]}"; do _nv_in "$1" "$r" && return 0; done; return 1; }
+_nv_hitid() { local i; [ -n "$1" ] || return 1; for i in "${_nv_ids[@]}"; do [ "$(_nv_id "$1")" = "$i" ] && return 0; done; return 1; }
+_nv_repo() { # $1=label $2=path: git dir/common dir/work tree (symlinks resolved) must not be, or lie in, a vault
+  _nv_meta "$2"
+  for _nv_x in "$_nv_gd" "$_nv_cd" "$_nv_tl"; do [ -n "$_nv_x" ] && _nv_hit "$_nv_x" && _nv_refuse "$1 (git metadata/work tree)"; done
+  _nv_hitid "$_nv_gd" && _nv_refuse "$1 (git dir)"; _nv_hitid "$_nv_cd" && _nv_refuse "$1 (git common dir)"
+}
+_nv_pushdest() { # PRD_DIR only (CRATE is never pushed): the remote a plain `git push` really uses, as a path
+  local d top br r u us=() k
+  _nv_meta "$PRD_DIR"; d="$_nv_a"; top="$_nv_tl"; [ -n "$top" ] || return 0
+  br="$(_nv_g -C "$d" symbolic-ref -q --short HEAD 2>/dev/null)"
+  r=; [ -n "$br" ] && r="$(_nv_g -C "$d" config --get "branch.$br.pushRemote" 2>/dev/null)"
+  [ -n "$r" ] || r="$(_nv_g -C "$d" config --get remote.pushDefault 2>/dev/null)"
+  [ -n "$r" ] || { [ -n "$br" ] && r="$(_nv_g -C "$d" config --get "branch.$br.remote" 2>/dev/null)"; }
+  [ -n "$r" ] || r=origin
+  mapfile -t us < <(_nv_g -C "$d" remote get-url --push --all "$r" 2>/dev/null || _nv_g -C "$d" ls-remote --get-url "$r" 2>/dev/null)
+  for u in "${us[@]}"; do
+    case "$u" in
+      file://*) u="${u#file://}"; case "$u" in localhost/*) u="${u#localhost}";; /*) ;; *) continue;; esac
+                u="${u//\\/\\\\}"; u="$(printf '%b' "${u//%/\\x}")";;                       # percent-decode
+      *://*) continue;;                                                                      # network URL
+    esac
+    [ "$u" != "${u%%:*}" ] && case "${u%%:*}" in */*) ;; *) continue;; esac                  # scp-style host:path
+    case "$u" in /*) ;; *) u="$top/$u";; esac
+    u="$(_nv_rp "$u")"; _nv_hit "$u" && _nv_refuse "PRD_DIR push destination"
+    _nv_meta "$u"; for k in "$_nv_gd" "$_nv_cd"; do [ -n "$k" ] && _nv_hit "$k" && _nv_refuse "PRD_DIR push destination"; done
+    _nv_hitid "$_nv_gd" && _nv_refuse "PRD_DIR push destination"; _nv_hitid "$_nv_cd" && _nv_refuse "PRD_DIR push destination"
+  done
+}
 if [ "${#_nv_roots[@]}" -gt 0 ]; then
-  # derived write roots: every path this script or its libs write to, symlinks resolved
-  for _nv_var in PRD_DIR CRATE MLEDGER EVD PROXY_EVD BASELINE NOISE_FLOOR CL LOG WORK_EVD CAL DEPLOY SYN; do
-    _nv_hit "$(_nv_rp "${!_nv_var}")" && _nv_refuse "$_nv_var"
+  _nv_lock="${MCPHOST_DEPLOY_LOCK_PATH:-$HOME/.cache/mcphost-deploy/redeploy.lock}"; _nv_cfg="$HOME/.config/vibeloop"
+  # every path the script or its libs write, plus the directories above them (a symlinked component is resolved)
+  for _nv_p in "$PRD_DIR" "$PRD_DIR/vibeloop" "$PRD_DIR/evidence" "$PRD_DIR/evidence/mcp-host" "$CRATE" "$MLEDGER" "$EVD" "$EVD/LATEST" "$PROXY_EVD" \
+      "$BASELINE" "$NOISE_FLOOR" "$CL" "$LOG" "$(dirname "$LOG")" "$WORK_EVD" "$WORK_EVD/measure" "$WORK_EVD/proxy" "$WORK_EVD/noise-floor" "$DEPLOY" "$SYN" \
+      "$SYN/runs" "$SYN/runs/mcp-host-project-consume" "$CAL" "$(dirname "$CAL")" "$_nv_cfg" "$_nv_cfg/harness-verified" "$_nv_cfg/harness-probe-last" \
+      "$_nv_cfg/measure-cycle-skips" "$HOME/.cache/vibeloop" "$HOME/.cache/vibeloop/harness-probe" "$HOME/.cache/vibeloop-build" "$(cargo_target_root)" \
+      "$_nv_lock" "$(dirname "$_nv_lock")" "$ROLLED_BACK_STATE" "$(dirname "$ROLLED_BACK_STATE")"; do
+    _nv_hit "$(_nv_rp "$_nv_p")" && _nv_refuse "derived write path $_nv_p"
   done
-  for _nv_p in "${MCPHOST_DEPLOY_LOCK_PATH:-$HOME/.cache/mcphost-deploy/redeploy.lock}" "$ROLLED_BACK_STATE" "$HOME/.config/vibeloop/measure-cycle-skips"; do
-    _nv_hit "$(_nv_rp "$_nv_p")" && _nv_refuse "derived path $_nv_p"
-  done
-  for _nv_var in PRD_DIR CRATE; do   # git identity: common dir, work-tree top-level, local push destinations
-    _nv_x="$(_nv_git "${!_nv_var}")"; _nv_t="$(_nv_rp "${!_nv_var}")"
-    for _nv_g in "${_nv_gids[@]}"; do [ -n "${_nv_x%%|*}" ] && [ "${_nv_x%%|*}" = "$_nv_g" ] && _nv_refuse "$_nv_var (git common dir)"; done
-    [ -n "${_nv_x#*|}" ] && _nv_hit "${_nv_x#*|}" && _nv_refuse "$_nv_var (work tree)"
-    [ -d "${!_nv_var}/.git" ] || [ -f "${!_nv_var}/.git" ] || continue
-    _nv_urls="$({ git -C "${!_nv_var}" remote 2>/dev/null; git -C "${!_nv_var}" config --get-regexp '^(branch\..*\.pushremote|remote\.pushdefault)$' 2>/dev/null | awk '{print $2}'; } | sort -u | while read -r _nv_r; do
-      git -C "${!_nv_var}" remote get-url --push --all "$_nv_r" 2>/dev/null || git -C "${!_nv_var}" ls-remote --get-url "$_nv_r" 2>/dev/null; done)"
-    while IFS= read -r _nv_u; do
-      [ -n "$_nv_u" ] || continue; _nv_u="${_nv_u#file://}"
-      case "$_nv_u" in *://*) continue;; esac   # network URL: not a local path
-      [ "$_nv_u" != "${_nv_u%%:*}" ] && case "${_nv_u%%:*}" in */*) ;; *) continue;; esac   # scp-style host:path
-      case "$_nv_u" in /*) ;; *) _nv_u="${!_nv_var}/$_nv_u";; esac
-      _nv_u="$(_nv_rp "$_nv_u")"; _nv_hit "$_nv_u" && _nv_refuse "$_nv_var push destination"
-      _nv_x="$(_nv_git "$_nv_u")"; for _nv_g in "${_nv_gids[@]}"; do [ -n "${_nv_x%%|*}" ] && [ "${_nv_x%%|*}" = "$_nv_g" ] && _nv_refuse "$_nv_var push destination"; done
-    done <<< "$_nv_urls"
-  done
+  _nv_repo PRD_DIR "$PRD_DIR"; _nv_repo CRATE "$CRATE"; _nv_pushdest
 fi
 mkdir -p "$WORK_EVD"
 # <<< A1296 NOTES GUARD

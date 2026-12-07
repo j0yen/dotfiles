@@ -18,40 +18,57 @@
 #    the resolved work-tree and push-URL checks, not by auditing config sources.
 #  - mcphost-explore-run.sh (a different script, outside this PR's one-file scope) is not
 #    changed; the same push-destination check should be applied there separately.
-#  - the guard clears GIT_DIR/GIT_WORK_TREE/... for the whole run (intended: git -C is honest).
+#  - the guard clears GIT_DIR/GIT_WORK_TREE/GIT_TRACE*/... for the whole run (intended: git -C is honest).
+#  - EVD/LATEST symlinked into the vault: only the guard side is tested (the write needs a fully
+#    successful measure run, not reproducible with stubs).
+#  - paths created later under an already-checked root with a name the guard cannot know (e.g. the
+#    per-run evidence directory names) are covered through their checked parent only.
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d "${TMPDIR:-/tmp}/vm-notes-guard.XXXXXX")"; trap 'rm -rf -- "${T:?}"' EXIT
 pass=0; total=0
 ok() { total=$((total+1)); if eval "$1"; then pass=$((pass+1)); echo "ok - $2"; else echo "NOT OK - $2"; fi; }
 GI=(-c user.name=t -c user.email=t@t)
-mkrepo() { mkdir -p "$1"; git -C "$1" init -q -b main; echo x > "$1/f"; git -C "$1" add f; git -C "$1" "${GI[@]}" commit -q -m init; }
-# snap <dir>: HEAD, refs, reflog, every entry (type/link target) and every file's content hash
+mkrepo() { mkdir -p "$1/vibeloop"; git -C "$1" init -q -b main; git -C "$1" config user.name t; git -C "$1" config user.email t@t
+  echo x > "$1/f"; : > "$1/vibeloop/.keep"; git -C "$1" add f vibeloop/.keep; git -C "$1" commit -q -m init; }
+# snap <dir>: every entry with type/link target and content hash, INCLUDING all git metadata, plus HEAD/refs/reflog
 snap() { { git -C "$1" rev-parse HEAD; git -C "$1" for-each-ref; git -C "$1" reflog
-  (cd "$1" && find . -path ./.git -prune -o -printf '%p %y %l\n' | sort; find . -path ./.git -prune -o -type f -exec sha256sum {} + | sort); } 2>&1; }
+  (cd "$1" && find . -printf '%p %y %l\n' | sort; find . -type f -exec sha256sum {} + | sort); } 2>&1; }
+# fp <path>: content fingerprint of a file/dir/absent path (for expected-write checks)
+fp() { if [ -f "$1" ]; then sha256sum < "$1"; elif [ -e "$1" ]; then echo dir; else echo none; fi; }
 
-setup_home() { # $1=case name; sets H, CALLS, VAULT, ENVARGS=()
-  rm -rf -- "${T:?}/${1:?}"; H="$T/$1/home"; mkdir -p "$H/.local/bin" "$H/brain/journal" "$H/.config/vibeloop"
-  mkrepo "$H/Notes"; mkrepo "$H/Documents/PRDs"; mkrepo "$H/wintermute/mcphost"
-  VAULT="$H/Notes"; ENVARGS=(); CALLS="$T/$1/git-calls"; : > "$CALLS"
+setup_home() { # $1=case name; sets H, CALLS, VAULT, CASE, ENVARGS=(), XP/XV/XR=()
+  CASE="$1"; rm -rf -- "${T:?}/${1:?}"; H="$T/$1/home"; mkdir -p "$H/.local/bin" "$H/brain/journal" "$H/.config/vibeloop" "$H/repos/mcphost-deploy"
+  mkrepo "$H/Notes"; mkrepo "$H/Documents/PRDs"; mkrepo "$H/wintermute/mcphost"; mkrepo "$H/repos/synthorg"
+  VAULT="$H/Notes"; ENVARGS=(); XP=(); XV=(); XR=(); XD=(); XM=(); CALLS="$T/$1/git-calls"; MK="$T/$1/mkdirs"; : > "$CALLS"; : > "$MK"
   cat > "$H/.local/bin/git" <<STUB
 #!/usr/bin/env bash
-d=.; v=\$1; [ "\$1" = -C ] && { d=\$2; v=\$3; }
+a=("\$@"); d=.; v=
+while [ \${#a[@]} -gt 0 ]; do case "\${a[0]}" in -C) d="\${a[1]}"; a=("\${a[@]:2}");; -*) a=("\${a[@]:1}");; *) v="\${a[0]}"; break;; esac; done
 rp=\$(cd "\$d" 2>/dev/null && pwd -P); c=\$(/usr/bin/git -C "\$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
 t=\$(/usr/bin/git -C "\$d" rev-parse --show-toplevel 2>/dev/null)
 echo "\$v|\$rp|\$c|\$t|\${GIT_WORK_TREE:-}" >> "$CALLS"; exec /usr/bin/git "\$@"
 STUB
-  for c in curl systemctl nats timeout; do printf '#!/usr/bin/env bash\nexit 1\n' > "$H/.local/bin/$c"; done
+  printf '#!/usr/bin/env bash\necho "{\\"version\\":\\"1.2.3\\"}"\n' > "$H/.local/bin/curl"
+  cat > "$H/.local/bin/uv" <<STUB
+#!/usr/bin/env bash
+if [ "\$*" = "run mcphost-deploy doctor --host mcphost-1" ] && [ -f "$H/doctor-ok" ]; then echo "main=abc last_pass=abc deployed=abc drift=none"; exit 0; fi
+exit 1
+STUB
+  printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$H/.local/bin/timeout"
+  for c in systemctl nats; do printf '#!/usr/bin/env bash\nexit 1\n' > "$H/.local/bin/$c"; done
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = build ]; then mkdir -p "${CARGO_TARGET_DIR:-t}/release"; : > "${CARGO_TARGET_DIR:-t}/release/mcphost"; fi\nexit 0\n' > "$H/.local/bin/cargo"
+  printf '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in -*) ;; *) echo "mkdir|$(realpath -m -- "$a")" >> "%s";; esac; done\nexec /usr/bin/mkdir "$@"\n' "$MK" > "$H/.local/bin/mkdir"
   chmod +x "$H/.local/bin/"*
 }
-mk_origin() { # PRDs gets an upstream with one pending fast-forward adding newfile.txt
-  local O="$T/$CASE/origin.git" W="$T/$CASE/w"; git init -q --bare -b main "$O"
-  git -C "$H/Documents/PRDs" remote add origin "$O"; git -C "$H/Documents/PRDs" push -q origin main
-  git -C "$H/Documents/PRDs" branch -q -u origin/main; git clone -q "$O" "$W"; echo new > "$W/newfile.txt"
-  git -C "$W" add newfile.txt; git -C "$W" "${GI[@]}" commit -q -m n; git -C "$W" push -q origin main; }
+mk_bare() { # <repo> -> bare origin $T/$CASE/origin.git holding repo's main plus one pending commit (newfile.txt)
+  local O="$T/$CASE/origin.git" W="$T/$CASE/w"; git init -q --bare -b main "$O"; git -C "$1" push -q "$O" main
+  git clone -q "$O" "$W"; echo new > "$W/newfile.txt"; git -C "$W" add newfile.txt; git -C "$W" "${GI[@]}" commit -q -m n; git -C "$W" push -q origin main; BARE="$O"; }
+mk_origin() { mk_bare "$H/Documents/PRDs"; git -C "$H/Documents/PRDs" remote add origin "$BARE"; git -C "$H/Documents/PRDs" branch -q -u origin/main 2>/dev/null || git -C "$H/Documents/PRDs" fetch -q origin && git -C "$H/Documents/PRDs" branch -q -u origin/main; }
+pushcfg() { git -C "$H/Documents/PRDs" checkout -q -b review; git -C "$H/Documents/PRDs" config push.default current; }
 run() { env -i HOME="$H" PATH=/usr/bin:/bin TERM=dumb "${ENVARGS[@]}" bash "$1" >"$T/out" 2>"$T/err"; }
-# vault_hits <calls> <vault>: recorded write calls whose resolved dir/top-level/work-tree/common dir is the vault
-vault_hits() { awk -F'|' -v V="$2" '$1 ~ /^(pull|fetch|add|commit|push|worktree|checkout|merge|reset)$/ && (index($2,V)==1 || index($4,V)==1 || index($5,V)==1 || $3==V"/.git"){n++} END{print n+0}' "$1"; }
+# vault_hits <calls> <vault> [verb-regex]: recorded WRITE calls (never tag -l / rev-parse / config) resolved to the vault
+vault_hits() { awk -F'|' -v V="$2" -v R="${3:-^(pull|fetch|add|commit|push|worktree|checkout|merge|reset)$}" '$1 ~ R && (index($2,V)==1 || index($4,V)==1 || index($5,V)==1 || $3==V"/.git"){n++} END{print n+0}' "$1"; }
 anywrites() { grep -cE '^(pull|fetch|add|commit|push)\|' "$CALLS"; }
 
 REAL="$here/.local/bin/vibeloop-measure.sh"
@@ -59,80 +76,129 @@ M="$T/mutant"; mkdir -p "$M/bin" "$M/lib"; cp "$REAL" "$M/bin/"; cp "$here"/.loc
 sed -i '/^# >>> A1296 NOTES GUARD/,/^# <<< A1296 NOTES GUARD/{/^mkdir -p "\$WORK_EVD"$/!d}' "$M/bin/vibeloop-measure.sh"
 MUT="$M/bin/vibeloop-measure.sh"
 ok "grep -q 'A1296 NOTES GUARD' '$REAL' && ! grep -q 'NOTES GUARD\|_nv_' '$MUT' && grep -q '^mkdir -p \"\$WORK_EVD\"' '$MUT' && bash -n '$MUT'" "mutant built: guard stripped, WORK_EVD mkdir kept, parses"
-# the hit detector itself: unrelated writes must not count as a vault write
-printf 'fetch|/x/crate|/x/crate/.git|/x/crate|\npull|/x/prd|/x/prd/.git|/x/prd|\n' > "$T/syn"
-ok "[ \$(vault_hits '$T/syn' /x/vault) -eq 0 ]" "detector: CRATE/PRD writes elsewhere are not vault writes"
-printf 'pull|/x/prd|/x/vault/.git|/x/prd|\n' > "$T/syn"; ok "[ \$(vault_hits '$T/syn' /x/vault) -eq 1 ]" "detector: a common-dir == vault write counts"
+# the oracle itself: read-only listings and unrelated writes never count; vault writes do
+printf 'tag|/x/vault|/x/vault/.git|/x/vault|\nrev-parse|/x/vault|/x/vault/.git|/x/vault|\nfetch|/x/crate|/x/crate/.git|/x/crate|\npull|/x/prd|/x/prd/.git|/x/prd|\n' > "$T/syn"
+ok "[ \$(vault_hits '$T/syn' /x/vault) -eq 0 ]" "oracle: tag -l / rev-parse on the vault and writes elsewhere are not vault writes"
+printf 'pull|/x/prd|/x/vault/.git|/x/prd|\n' > "$T/syn"; ok "[ \$(vault_hits '$T/syn' /x/vault) -eq 1 ]" "oracle: a write whose common dir is the vault counts"
 
-# ---- known-bad cases: each defines prep+ENVARGS (+VAULT) for the CURRENT fresh home ----
-c_env()      { ENVARGS=(DREAM_PRD_DIR="$H/Notes"); }
-c_symlink()  { ln -s "$H/Notes" "$H/alias"; ENVARGS=(DREAM_PRD_DIR="$H/alias/"); }
-c_dotdot()   { ENVARGS=(DREAM_PRD_DIR="$H/Documents/../Notes/."); }
-c_inside()   { mkdir -p "$H/Notes/PRDs"; ENVARGS=(DREAM_PRD_DIR="$H/Notes/PRDs"); }
-c_insidenew(){ ENVARGS=(DREAM_PRD_DIR="$H/Notes/not/yet/there"); }
-c_limprd()   { echo 'PRD_DIR=$HOME/Notes' > "$H/.config/vibeloop/limits"; }
-c_limcrate() { echo 'CRATE=$HOME/Notes' > "$H/.config/vibeloop/limits"; }
-c_summa()    { mkrepo "$H/vault2"; VAULT="$H/vault2"; ENVARGS=(SUMMA_VAULT="$H/vault2" DREAM_PRD_DIR="$H/vault2"); }
-c_memsync()  { mkrepo "$H/vault3"; VAULT="$H/vault3"; ENVARGS=(MEMORY_SYNC_REPO="$H/vault3" DREAM_PRD_DIR="$H/vault3/sub"); }
-c_physical() { mv "$H/Notes" "$H/phys"; ln -s "$H/phys" "$H/Notes"; VAULT="$H/phys"; ENVARGS=(DREAM_PRD_DIR="$H/phys"); }
-c_reposnotes(){ rm -rf -- "${H:?}/Notes"; mkrepo "$H/repos/notes"; VAULT="$H/repos/notes"; ENVARGS=(DREAM_PRD_DIR="$H/repos/notes"); }
-c_f01stale() { ENVARGS=(DREAM_PRD_DIR="$H/Notes"); echo 'PRD_DIR=$HOME/Documents/PRDs' > "$H/.config/vibeloop/limits"; }  # derived EVD/MLEDGER stay in the vault
-c_f02workevd(){ ENVARGS=(VIBELOOP_WORK_EVD="$H/Notes/new-evidence"); }
-c_f03wtcrate(){ git -C "$H/Notes" worktree add -q "$H/wt" -b wtb; echo 'CRATE=$HOME/wt' > "$H/.config/vibeloop/limits"; }
-c_f03wtprd() { git -C "$H/Notes" worktree add -q "$H/wt" -b wtb; ENVARGS=(DREAM_PRD_DIR="$H/wt"); }
-c_f04corewt(){ mk_origin; git -C "$H/Documents/PRDs" config core.worktree "$H/Notes"; }  # (git ignores core.worktree set only via include.path, so the direct key is the real route)
-c_f05evsym() { mkdir -p "$H/Notes/evi"; ln -s "$H/Notes/evi" "$H/Documents/PRDs/evidence"; }
-c_f05vlsym() { mkdir -p "$H/Notes/vl"; ln -s "$H/Notes/vl" "$H/Documents/PRDs/vibeloop"; }
-c_logsym()   { mkdir -p "$H/Notes/brainx/journal"; rm -rf -- "${H:?}/brain"; ln -s "$H/Notes/brainx" "$H/brain"; }
-c_pushpath() { git -C "$H/Documents/PRDs" remote add origin "$H/Notes"; }
-c_pushfile() { git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" config remote.origin.pushurl "file://$H/Notes"; }
-c_pushrel()  { git -C "$H/Documents/PRDs" remote add origin ../../Notes; }
-c_pushwt()   { git -C "$H/Notes" worktree add -q "$H/wt" -b wtb; git -C "$H/Documents/PRDs" remote add up https://example.invalid/x.git; git -C "$H/Documents/PRDs" config branch.main.pushRemote "$H/wt"; }
+# ---- known-bad cases. Each c_<n> preps the CURRENT fresh home and sets ENVARGS and its expected vault effect:
+#   XP=new/changed paths  XD=paths that must disappear  XV=write verbs recorded against the vault  XR=refs created in the vault
+c_env()      { ENVARGS=(DREAM_PRD_DIR="$H/Notes"); XP=("$H/Notes/vibeloop/measure-ledger.md"); }
+c_symlink()  { ln -s "$H/Notes" "$H/alias"; ENVARGS=(DREAM_PRD_DIR="$H/alias/"); XP=("$H/Notes/vibeloop/measure-ledger.md"); }
+c_dotdot()   { ENVARGS=(DREAM_PRD_DIR="$H/Documents/../Notes/."); XP=("$H/Notes/vibeloop/measure-ledger.md"); }
+c_inside()   { mkdir -p "$H/Notes/PRDs/vibeloop"; ENVARGS=(DREAM_PRD_DIR="$H/Notes/PRDs"); XP=("$H/Notes/PRDs/vibeloop/measure-ledger.md"); }
+c_insidenew(){ ENVARGS=(DREAM_PRD_DIR="$H/Notes/not/yet/there"); XP=("$H/Notes/not/yet/there/evidence/mcp-host/measure"); }
+c_limprd()   { echo 'PRD_DIR=$HOME/Notes' > "$H/.config/vibeloop/limits"; XV=(pull); }  # derived ledger/evidence paths stay at the original PRDs; the final PRD_DIR is pulled
+c_limcrate() { echo 'CRATE=$HOME/Notes' > "$H/.config/vibeloop/limits"; XV=(fetch); }
+c_summa()    { mkrepo "$H/vault2"; VAULT="$H/vault2"; ENVARGS=(SUMMA_VAULT="$H/vault2" DREAM_PRD_DIR="$H/vault2"); XP=("$H/vault2/vibeloop/measure-ledger.md"); }
+c_memsync()  { mkrepo "$H/vault3"; VAULT="$H/vault3"; ENVARGS=(MEMORY_SYNC_REPO="$H/vault3" DREAM_PRD_DIR="$H/vault3/sub"); XP=("$H/vault3/sub/evidence/mcp-host/measure"); }
+c_physical() { mv "$H/Notes" "$H/phys"; ln -s "$H/phys" "$H/Notes"; VAULT="$H/phys"; ENVARGS=(DREAM_PRD_DIR="$H/phys"); XP=("$H/phys/vibeloop/measure-ledger.md"); }
+c_reposnotes(){ rm -rf -- "${H:?}/Notes"; mkrepo "$H/repos/notes"; VAULT="$H/repos/notes"; ENVARGS=(DREAM_PRD_DIR="$H/repos/notes"); XP=("$H/repos/notes/vibeloop/measure-ledger.md"); }
+c_f01stale() { ENVARGS=(DREAM_PRD_DIR="$H/Notes"); echo 'PRD_DIR=$HOME/Documents/PRDs' > "$H/.config/vibeloop/limits"; XP=("$H/Notes/vibeloop/measure-ledger.md"); }
+c_f02workevd(){ ENVARGS=(VIBELOOP_WORK_EVD="$H/Notes/new-evidence"); XP=("$H/Notes/new-evidence"); }
+c_f03wtcrate(){ git -C "$H/Notes" worktree add -q "$H/wt" -b wtb; echo 'CRATE=$HOME/wt' > "$H/.config/vibeloop/limits"; XV=(fetch); }
+c_f03wtprd() { git -C "$H/Notes" worktree add -q "$H/wt" -b wtb; ENVARGS=(DREAM_PRD_DIR="$H/wt"); XV=(commit); }
+c_f04corewt(){ mk_origin; git -C "$H/Documents/PRDs" config core.worktree "$H/Notes"; XP=("$H/Notes/newfile.txt"); }  # git ignores core.worktree set only via include.path
+c_f05evsym() { mkdir -p "$H/Notes/evi"; ln -s "$H/Notes/evi" "$H/Documents/PRDs/evidence"; XP=("$H/Notes/evi/mcp-host/measure"); }
+c_f05vlsym() { mkdir -p "$H/Notes/vl"; rm -rf -- "${H:?}/Documents/PRDs/vibeloop"; ln -s "$H/Notes/vl" "$H/Documents/PRDs/vibeloop"; XP=("$H/Notes/vl/measure-ledger.md"); }
+c_logsym()   { mkdir -p "$H/Notes/brainx/journal"; rm -rf -- "${H:?}/brain"; ln -s "$H/Notes/brainx" "$H/brain"; XP=("$H/Notes/brainx/journal/vibeloop-measure.log"); }
+# a1: derived roots reached through ordinary env overrides / descendant symlinks (probe branch needs a healthy doctor)
+probe_ok()   { touch "$H/doctor-ok"; }
+c_symruns()  { probe_ok; mkdir -p "$H/Notes/runs/mcp-host-project-consume"; echo keep > "$H/Notes/runs/mcp-host-project-consume/f"; ln -s "$H/Notes/runs" "$H/repos/synthorg/runs"; XD=("$H/Notes/runs/mcp-host-project-consume"); }
+c_probelast(){ probe_ok; echo "0 none" > "$H/Notes/plast"; ln -s "$H/Notes/plast" "$H/.config/vibeloop/harness-probe-last"; XP=("$H/Notes/plast"); }
+c_workmeasure(){ probe_ok; touch "$H/.config/vibeloop/harness-verified"; mkdir -p "$H/Notes/we" "$H/wev"; ln -s "$H/Notes/we" "$H/wev/measure"; ENVARGS=(VIBELOOP_WORK_EVD="$H/wev"); XM=("$H/Notes/we/"); }  # the run dir is created then moved out, so the write is shown by the mkdir stub log
+# git metadata inside the vault (separate git dir / .git symlink / submodule-style modules dir)
+mk_ext() { # $1=ext dir, $2=metadata dir (inside the vault): external checkout with a pending upstream update
+  mk_bare "$H/Documents/PRDs"; git clone -q --separate-git-dir "$2" "$BARE" "$1"; git -C "$1" config user.name t; git -C "$1" config user.email t@t; }
+c_gitmeta()  { mk_ext "$H/ext" "$H/Notes/gitmeta"; ENVARGS=(DREAM_PRD_DIR="$H/ext"); XP=("$H/Notes/gitmeta/FETCH_HEAD"); }
+c_gitmodules(){ mkdir -p "$H/Notes/.git/modules"; mk_ext "$H/ext" "$H/Notes/.git/modules/sub"; ENVARGS=(DREAM_PRD_DIR="$H/ext"); XP=("$H/Notes/.git/modules/sub/FETCH_HEAD"); }
+c_gitsym()   { mk_bare "$H/Documents/PRDs"; git clone -q "$BARE" "$H/ext"; mv "$H/ext/.git" "$H/Notes/gm"; ln -s "$H/Notes/gm" "$H/ext/.git"; ENVARGS=(DREAM_PRD_DIR="$H/ext"); XP=("$H/Notes/gm/FETCH_HEAD"); }
+# PRD push destinations that resolve into the vault (plain `git push` after the doctor-unreachable ledger commit)
+c_pushpath() { pushcfg; git -C "$H/Documents/PRDs" remote add origin "$H/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+c_pushfile() { pushcfg; git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" config remote.origin.pushurl "file://$H/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+c_pushlocalhost(){ pushcfg; git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" config remote.origin.pushurl "file://localhost$H/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+c_pushenc()  { pushcfg; git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" config remote.origin.pushurl "file://$H/%4eotes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+c_pushspace(){ pushcfg; ln -s "$H/Notes" "$H/my notes"; git -C "$H/Documents/PRDs" remote add origin "$H/my notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+c_pushrel()  { pushcfg; git -C "$H/Documents/PRDs" remote add origin ../../Notes; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+c_pushwt()   { pushcfg; git -C "$H/Notes" worktree add -q "$H/wt" -b wtb; git -C "$H/Documents/PRDs" remote add up https://example.invalid/x.git; git -C "$H/Documents/PRDs" config branch.review.pushRemote "$H/wt"; XR=(refs/heads/review); }
+c_pushsub()  { pushcfg; git -C "$H/Documents/PRDs" remote add origin "$H/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; mkdir -p "$H/Documents/PRDs/sub/vibeloop"; ENVARGS=(DREAM_PRD_DIR="$H/Documents/PRDs/sub"); XR=(refs/heads/review); }
+c_pushbranchremote(){ pushcfg; git -C "$H/Documents/PRDs" config branch.review.remote "$H/Notes"; XR=(refs/heads/review); }
+c_pushinstead(){ pushcfg; git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" config branch.review.remote origin; git -C "$H/Documents/PRDs" config "url.$H/Notes.insteadOf" https://example.invalid/x.git; XR=(refs/heads/review); }
+c_pushpinstead(){ pushcfg; git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" config branch.review.remote origin; git -C "$H/Documents/PRDs" config "url.$H/Notes.pushInsteadOf" https://example.invalid/x.git; XR=(refs/heads/review); }
+c_pushdefault(){ pushcfg; git -C "$H/Documents/PRDs" remote add origin https://example.invalid/x.git; git -C "$H/Documents/PRDs" remote add v "$H/Notes"; git -C "$H/Documents/PRDs" config remote.pushDefault v; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
 
-# badcase <name> <mut|guardonly>
+# build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
+# SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
+c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
+m_btr()      { ( export HOME="$H" PATH="$H/.local/bin:/usr/bin:/bin" BUILD_TARGET_ROOT="$H/Notes"; . "$M/lib/vibeloop-target-root.sh"; build_tag_worktree "$H/wintermute/mcphost" 9999.0.0-t v0.1.0 /dev/null >/dev/null 2>&1 ); }
+
+# badcase <name>: guarded run on one fresh home, mutant on a second fresh home built by the same prep
 badcase() {
-  local n="$1" mode="$2" before after
-  CASE="$n"; setup_home "$n"; "c_$n"; before="$(snap "$VAULT")"
+  local n="$1" before after p b a ref pre=() i
+  setup_home "$n"; "c_$n"; before="$(snap "$VAULT")"
   run "$REAL"; local rc=$?; after="$(snap "$VAULT")"
   ok "[ $rc -eq 78 ]" "$n: guarded run refuses with exit 78 (rc=$rc)"
   ok "grep -q 'REFUSED' '$T/err' && ! grep -q REFUSED '$T/out'" "$n: refusal message on stderr only"
-  ok "[ \"\$before\" = \"\$after\" ]" "$n: vault HEAD/refs/reflog/entries/contents unchanged"
+  ok "[ \"\$before\" = \"\$after\" ]" "$n: vault entries/contents/git metadata/refs/reflog unchanged"
   ok "[ \$(vault_hits '$CALLS' '$VAULT') -eq 0 ] && [ \$(anywrites) -eq 0 ]" "$n: no git write call at all before the refusal"
   ok "[ -z \"\$(find '$H/brain/' -name '*.log' 2>/dev/null)\" ] || [ '$n' = logsym ]" "$n: no log line written before the decision"
-  CASE="$n-mut"; setup_home "$n-mut"; "c_$n"; before="$(snap "$VAULT")"
-  run "$MUT"; after="$(snap "$VAULT")"
-  if [ "$mode" = mut ]; then
-    ok "[ \"\$before\" != \"\$after\" ] || [ \$(vault_hits '$CALLS' '$VAULT') -gt 0 ]" "$n: MUTANT writes into this case's own vault ($VAULT)"
-  else
-    ok "grep -qE '^(pull|fetch)\|' '$CALLS'" "$n: MUTANT proceeds to its git effects (route is push-only; see push-route control)"
-  fi
+  setup_home "$n-mut"; "c_$n"
+  for p in "${XP[@]}" "${XD[@]}"; do pre+=("$(fp "$p")"); done; before="$(snap "$VAULT")"
+  if declare -F "m_$n" >/dev/null; then "m_$n"; else run "$MUT"; fi
+  after="$(snap "$VAULT")"; i=0
+  ok "[ \"\$before\" != \"\$after\" ] || [ \$(vault_hits '$CALLS' '$VAULT') -gt 0 ] || grep -q '^mkdir|$VAULT/' '$MK'" "$n: MUTANT changed its own vault ($VAULT)"
+  for p in "${XP[@]}"; do ok "[ \"\$(fp '$p')\" != '${pre[$i]}' ]" "$n: MUTANT wrote exactly ${p#$T/}"; i=$((i+1)); done
+  for p in "${XD[@]}"; do ok "[ ! -e '$p' ]" "$n: MUTANT removed exactly ${p#$T/}"; i=$((i+1)); done
+  for p in "${XV[@]}"; do ok "[ \$(vault_hits '$CALLS' '$VAULT' '^$p\$') -gt 0 ]" "$n: MUTANT recorded a $p resolved to the vault"; done
+  for p in "${XM[@]}"; do ok "grep -q '^mkdir|$p' '$MK'" "$n: MUTANT's mkdir resolved to ${p#$T/}"; done
+  for ref in "${XR[@]}"; do ok "git -C '$VAULT' rev-parse -q --verify $ref >/dev/null" "$n: MUTANT's push created $ref in the vault"; done
 }
-for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt f05evsym logsym; do badcase "$c" mut; done
-for c in f05vlsym pushpath pushfile pushrel pushwt; do badcase "$c" guardonly; done
+for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
+         f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
+         pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
-# push-route control: the configured push destination really is a write route into the vault
-CASE=ctl; setup_home ctl; c_pushpath; git -C "$H/Documents/PRDs" push -q origin HEAD:refs/heads/a1296-probe 2>/dev/null
-ok "git -C '$H/Notes' rev-parse -q --verify refs/heads/a1296-probe >/dev/null" "push route: a push from the PRD repo creates a ref in the vault (so refusing the remote matters)"
+# EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
+# stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
+setup_home latest; mkdir -p "$H/Notes/lt"; mkdir -p "$H/Documents/PRDs/evidence/mcp-host/measure"; ln -s "$H/Notes/lt/LATEST" "$H/Documents/PRDs/evidence/mcp-host/measure/LATEST"; b="$(snap "$H/Notes")"; run "$REAL"; rc=$?
+ok "[ $rc -eq 78 ] && grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ \$(anywrites) -eq 0 ]" "latest: EVD/LATEST symlinked into the vault is refused before any effect (guard side only)"
+
+# ---- tracing: the guard's own git probes must not write (GIT_TRACE* aimed at a vault file) ----
+setup_home trace; ENVARGS=(DREAM_PRD_DIR="$H/Notes" GIT_TRACE="$H/Notes/trace.out" GIT_TRACE2="$H/Notes/trace2.out" GIT_TRACE2_EVENT="$H/Notes/t3.out" GIT_TRACE_SETUP="$H/Notes/t4.out"); b="$(snap "$H/Notes")"; run "$REAL"; rc=$?
+ok "[ $rc -eq 78 ] && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ ! -e '$H/Notes/trace.out' ]" "trace: GIT_TRACE* into the vault: guard refuses and its probes write no trace file"
+setup_home trace-mut; ENVARGS=(GIT_TRACE="$H/Notes/trace.out"); run "$MUT"; ok "[ -s '$H/Notes/trace.out' ]" "trace: MUTANT (no unset) lets git write a trace file into the vault"
+setup_home trace-ok; ENVARGS=(GIT_TRACE="$H/Documents/trace.out"); run "$REAL"; ok "[ ! -e '$H/Documents/trace.out' ] && grep -q '^pull|' '$CALLS'" "trace: safe run clears GIT_TRACE and still reaches its pull"
+
+# ---- push route proof: an implicit push from the PRD repo creates a ref in the vault (so the refusals matter) ----
+setup_home ctl; c_pushpath; git -C "$H/Documents/PRDs" push -q 2>/dev/null
+ok "git -C '$H/Notes' rev-parse -q --verify refs/heads/review >/dev/null" "push route: the plain implicit push of the stubbed config creates a vault ref"
 
 # ---- F04: GIT_* redirection cleared, safe targets proceed and write only to themselves ----
-CASE=f04gwt; setup_home f04gwt; mk_origin; ENVARGS=(GIT_WORK_TREE="$H/Notes"); b="$(snap "$H/Notes")"; run "$REAL"; rc=$?
+setup_home f04gwt; mk_origin; ENVARGS=(GIT_WORK_TREE="$H/Notes"); b="$(snap "$H/Notes")"; run "$REAL"; rc=$?
 ok "[ $rc -eq 0 ] && [ -f '$H/Documents/PRDs/newfile.txt' ] && [ ! -e '$H/Notes/newfile.txt' ] && [ \"\$b\" = \"\$(snap '$H/Notes')\" ]" "F04 GIT_WORK_TREE=vault: pull lands in the PRD checkout, nothing in the vault"
-CASE=f04gwt-mut; setup_home f04gwt-mut; mk_origin; ENVARGS=(GIT_WORK_TREE="$H/Notes"); run "$MUT"
-ok "[ -e '$H/Notes/newfile.txt' ] || [ \$(vault_hits '$CALLS' '$H/Notes') -gt 0 ]" "F04 MUTANT with GIT_WORK_TREE=vault checks the pull out into the vault"
-CASE=f04gd; setup_home f04gd; ENVARGS=(GIT_DIR="$H/Documents/PRDs/.git"); run "$REAL"; rc=$?
+setup_home f04gwt-mut; mk_origin; ENVARGS=(GIT_WORK_TREE="$H/Notes"); run "$MUT"
+ok "[ -e '$H/Notes/newfile.txt' ]" "F04 MUTANT with GIT_WORK_TREE=vault checks the pull out into the vault"
+setup_home f04gd; ENVARGS=(GIT_DIR="$H/Documents/PRDs/.git"); run "$REAL"; rc=$?
 ok "[ $rc -eq 0 ] && ! grep -q REFUSED '$T/err' && grep -q '^pull|$H/Documents/PRDs|' '$CALLS'" "F04 absolute safe GIT_DIR: no false refusal, PRD pull runs"
 
-# ---- reachable success: first guarded effect really ran ----
-CASE=ok; setup_home ok; run "$REAL"; rc=$?
+# ---- reachable success: first guarded effect really ran, nothing refused ----
+setup_home ok; run "$REAL"; rc=$?
 ok "[ $rc -eq 0 ] && grep -q '^pull|$H/Documents/PRDs|' '$CALLS' && grep -q '^fetch|$H/wintermute/mcphost|' '$CALLS'" "default targets: exit 0, PRD pull and CRATE fetch ran"
-ok "grep -q 'hub healthz unreachable' '$H/brain/journal/vibeloop-measure.log' && ! grep -q REFUSED '$T/err'" "default targets: script's own skip logged, no refusal"
-CASE=ok2; setup_home ok2; mkrepo "$T/scratch"; ENVARGS=(DREAM_PRD_DIR="$T/scratch"); run "$REAL"
-ok "grep -q '^pull|$T/scratch|' '$CALLS'" "scratch non-vault repo target reaches its pull"
-CASE=ok3; setup_home ok3; ENVARGS=(DREAM_PRD_DIR="$T/nonexistent/PRDs"); run "$REAL"; ok "! grep -q REFUSED '$T/err'" "nonexistent non-vault target not refused"
-CASE=ok4; setup_home ok4; rm -rf -- "${H:?}/Notes"; run "$REAL"; ok "grep -q '^pull|$H/Documents/PRDs|' '$CALLS'" "no vault on host: guard passes, pull ran"
-CASE=ok5; setup_home ok5; mk_origin; git -C "$H/Documents/PRDs" remote set-url --push origin "$T/ok5/origin.git"; run "$REAL"
+ok "grep -q 'doctor unreachable' '$H/brain/journal/vibeloop-measure.log' && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md' && grep -q '^commit|$H/Documents/PRDs|' '$CALLS' && grep -q '^push|$H/Documents/PRDs|' '$CALLS' && ! grep -q REFUSED '$T/err'" "default targets: reached the ledger append, commit and push in the PRD repo"
+setup_home ok2; mkrepo "$T/scratch"; ENVARGS=(DREAM_PRD_DIR="$T/scratch"); run "$REAL"
+ok "grep -q '^pull|$T/scratch|' '$CALLS' && grep -q '^commit|$T/scratch|' '$CALLS'" "scratch non-vault repo target reaches its pull and ledger commit"
+setup_home ok3; ENVARGS=(DREAM_PRD_DIR="$T/nonexistent/PRDs"); run "$REAL"; ok "! grep -q REFUSED '$T/err' && [ -d '$T/nonexistent/PRDs/evidence/mcp-host/measure' ]" "nonexistent non-vault target not refused, its evidence dir is created"
+setup_home ok4; rm -rf -- "${H:?}/Notes"; run "$REAL"; ok "grep -q '^pull|$H/Documents/PRDs|' '$CALLS'" "no vault on host: guard passes, pull ran"
+setup_home ok5; mk_origin; git -C "$H/Documents/PRDs" remote set-url --push origin "$T/ok5/origin.git"; run "$REAL"
 ok "! grep -q REFUSED '$T/err' && [ -f '$H/Documents/PRDs/newfile.txt' ]" "local non-vault push destination passes, pull lands in PRD"
-CASE=ok6; setup_home ok6; mkrepo "$H/other"; ENVARGS=(SUMMA_VAULT="$H/other"); run "$REAL"; ok "! grep -q REFUSED '$T/err' && grep -q '^pull|$H/Documents/PRDs|' '$CALLS'" "SUMMA_VAULT set to an unrelated repo: default targets still pass"
+setup_home ok6; mkrepo "$H/other"; ENVARGS=(SUMMA_VAULT="$H/other"); run "$REAL"; ok "! grep -q REFUSED '$T/err' && grep -q '^pull|$H/Documents/PRDs|' '$CALLS'" "SUMMA_VAULT set to an unrelated repo: default targets still pass"
+# minor false-refusal controls: read-only vault sources and unused remotes are not refused
+setup_home ok7; git clone -q "$H/Notes" "$T/ok7/crate-clone"; echo 'CRATE='"$T/ok7/crate-clone" > "$H/.config/vibeloop/limits"; b="$(snap "$H/Notes")"; run "$REAL"; rc=$?
+ok "[ $rc -eq 0 ] && ! grep -q REFUSED '$T/err' && grep -q '^fetch|$T/ok7/crate-clone|' '$CALLS' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ]" "independent CRATE clone whose origin is the vault: not refused, reaches its fetch, vault untouched"
+setup_home ok8; pushcfg; git -C "$H/Documents/PRDs" remote add origin "$H/other-bare.git" 2>/dev/null; git init -q --bare "$H/other-bare.git"; git -C "$H/Documents/PRDs" remote add unused "$H/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; b="$(snap "$H/Notes")"; run "$REAL"; rc=$?
+ok "[ $rc -eq 0 ] && ! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ]" "unused PRD remote pointing at the vault (push uses origin): not refused, vault untouched"
+setup_home ok9; mk_bare "$H/Documents/PRDs"; git clone -q "$BARE" "$H/extok"; ENVARGS=(DREAM_PRD_DIR="$H/extok/sub"); mkdir -p "$H/extok/sub"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && grep -q '^pull|$H/extok/sub|' '$CALLS'" "PRD_DIR as a subdirectory of a safe checkout (safe remote): not refused"
+setup_home ok10; touch "$H/doctor-ok"; run "$REAL"; ok "! grep -q REFUSED '$T/err' && [ -s '$H/.config/vibeloop/harness-probe-last' ]" "safe run reaches the harness-probe branch and writes its own probe marker"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]
