@@ -284,6 +284,12 @@ c_mdnear2()  { local P="$H/Documents/PRDs"; : > "$H/Notes/nm-file"; mkdir -p "$P
 c_mdnear3()  { local P="$H/Documents/PRDs"; mkdir -p "$H/Notes/spdir" "$P/.git/info"; ln -s "$H/Notes/spdir" "$P/.git/info/sparse-checkout"; GO=1; }   # a DIRECTORY link at an exempt name is not a read-only file reference
 c_mdnear4()  { local P="$H/Documents/PRDs"; : > "$H/Notes/nm-file"; mkdir -p "$P/.git/refs/info"; ln -s "$H/Notes/nm-file" "$P/.git/refs/info/sparse-checkout"; GO=1; }   # right basename, wrong anchored path
 
+
+# --- round 19: destination resolution is git's (enter_repo order + rev-parse --resolve-git-dir), not a parser ---
+c_pushshorts()  { pushcfg; ln -s "$H/Notes" "$H/short.git"; git -C "$H/Documents/PRDs" remote add origin "$H/short/"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }   # trailing slash, short absent
+c_pushshortfs() { pushcfg; ln -s "$H/Notes" "$H/short.git"; git -C "$H/Documents/PRDs" remote add origin "file://$H/short/"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+c_gfcrlf()      { pushcfg; mkdir -p "$H/pdest"; printf 'gitdir: %s\r\n' "$H/Notes/.git" > "$H/pdest/.git"; git -C "$H/Documents/PRDs" remote add origin "$H/pdest"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -315,7 +321,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg btrslash logsfile pdauto2 pdmirror trace2gd mdnear mdnear2 mdnear3 mdnear4 extgit relprd pdupmatch notesalias ancdir gitempty gitbadhead cachex cachey tagsym nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg btrslash logsfile pdauto2 pdmirror pushshorts pushshortfs gfcrlf trace2gd mdnear mdnear2 mdnear3 mdnear4 extgit relprd pdupmatch notesalias ancdir gitempty gitbadhead cachex cachey tagsym nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -555,6 +561,57 @@ for run_as in REAL MUT; do setup_home "okalt-$run_as"; P="$H/Documents/PRDs"; : 
 for run_as in REAL MUT; do setup_home "oktrgd-$run_as"; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/inc2.cfg"; printf '[includeIf "gitdir:%s/Documents/PRDs/.git"]\n\tpath = %s\n[includeIf "onbranch:main"]\n\tpath = %s\n' "$H" "$H/inc2.cfg" "$H/inc2.cfg" > "$H/.gitconfig"; ENVARGS=(GIT_DIR="$H/Documents/PRDs/.git")
   b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
   ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ ! -e '$H/Notes/trace.json' ] && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md'" "safe GIT_DIR + global includeIf gitdir:/onbranch: aiming trace2 at the vault ($run_as): git does not apply it at trace2 start, not refused, no trace file, ledger commit made"; done
+
+# --- round 19: safe controls for the named regressions, then the full destination-shape x target table with git's actual behaviour as the oracle ---
+for run_as in REAL MUT; do
+  setup_home "oksshort-$run_as"; pushcfg; git init -q --bare "$H/short.git"; git -C "$H/Documents/PRDs" remote add origin "$H/short/"; git -C "$H/Documents/PRDs" config branch.review.remote origin; b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/short.git' rev-parse -q --verify refs/heads/review >/dev/null" "origin=\$H/short/ with a safe short.git ($run_as): not refused, push lands in short.git, vault untouched"
+  setup_home "okgfcrlf-$run_as"; pushcfg; mkrepo "$H/safe"; mkdir -p "$H/pdest"; printf 'gitdir: %s\r\n' "$H/safe/.git" > "$H/pdest/.git"; git -C "$H/Documents/PRDs" remote add origin "$H/pdest"; git -C "$H/Documents/PRDs" config branch.review.remote origin; b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/safe' rev-parse -q --verify refs/heads/review >/dev/null" "CRLF gitfile pointing at a safe repo ($run_as): not refused, push lands there, vault untouched"
+done
+# one table: shape (how the destination is spelled/linked) x target (safe repo, vault, vault via symlink). For each combination the guard-removal mutant is run
+# first: whether the VAULT changes is what git actually does; the guarded run must refuse (78, vault untouched) exactly then and must not refuse otherwise.
+tbl_build() { # $1=shape $2=target dir; sets URL; layout under $H
+  local td="$2" rel
+  case "$1" in
+    plain) ln -s "$td" "$H/d"; URL="$H/d";;
+    slash) ln -s "$td" "$H/d"; URL="$H/d/";;
+    dslash) ln -s "$td" "$H/d"; URL="$H//d//";;
+    suffix) ln -s "$td" "$H/short.git"; URL="$H/short";;
+    suffixslash) ln -s "$td" "$H/short.git"; URL="$H/short/";;
+    suffixdotslash) ln -s "$td" "$H/short.git"; URL="$H/short/.";;
+    suffixexact) ln -s "$td" "$H/short.git"; URL="$H/short.git";;
+    suffixexactslash) ln -s "$td" "$H/short.git"; URL="$H/short.git/";;
+    file) ln -s "$td" "$H/short.git"; URL="file://$H/short/";;
+    fileplain) ln -s "$td" "$H/d"; URL="file://$H/d";;
+    gflf) mkdir "$H/pg"; printf 'gitdir: %s/.git\n' "$td" > "$H/pg/.git"; URL="$H/pg";;
+    gfcrlf) mkdir "$H/pg"; printf 'gitdir: %s/.git\r\n' "$td" > "$H/pg/.git"; URL="$H/pg";;
+    gfnonl) mkdir "$H/pg"; printf 'gitdir: %s/.git' "$td" > "$H/pg/.git"; URL="$H/pg";;
+    gfspaces) mkdir "$H/pg"; printf 'gitdir: %s/.git   \n' "$td" > "$H/pg/.git"; URL="$H/pg";;
+    gfslash) mkdir "$H/pg"; printf 'gitdir: %s/.git\r\n' "$td" > "$H/pg/.git"; URL="$H/pg/";;
+    gfrel) mkdir "$H/pg"; rel="$(realpath --relative-to="$H/pg" "$td/.git")"; printf 'gitdir: %s\n' "$rel" > "$H/pg/.git"; URL="$H/pg";;
+    gfsuffix) mkdir "$H/pg.git"; printf 'gitdir: %s/.git\r\n' "$td" > "$H/pg.git/.git"; URL="$H/pg";;   # pg absent: pg.git/.git is a gitfile
+    gfbad) mkdir "$H/pg"; printf 'gitdir: %s/nowhere\n' "$td" > "$H/pg/.git"; ln -s "$td" "$H/pg.git"; URL="$H/pg";;   # unusable gitfile ends git's search (nothing written)
+    emptydotgit) mkdir -p "$H/pg/.git"; ln -s "$td" "$H/pg.git"; URL="$H/pg";;
+    rel) ln -s "$td" "$H/d"; URL="../../d";;
+    relsuffix) ln -s "$td" "$H/short.git"; URL="../../short/";;
+  esac
+}
+for shape in plain slash dslash suffix suffixslash suffixdotslash suffixexact suffixexactslash file fileplain gflf gfcrlf gfnonl gfspaces gfslash gfrel gfsuffix gfbad emptydotgit rel relsuffix; do
+  for tgt in safe vault vlink; do
+    dec=; for run_as in MUT REAL; do
+      setup_home "tbl-$shape-$tgt-$run_as"; pushcfg; mkrepo "$H/safe"; ln -s "$H/Notes" "$H/notes-link"
+      case "$tgt" in safe) td="$H/safe";; vault) td="$H/Notes";; vlink) td="$H/notes-link";; esac
+      tbl_build "$shape" "$td"; git -C "$H/Documents/PRDs" remote add origin "$URL"; git -C "$H/Documents/PRDs" config branch.review.remote origin
+      b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; rc=$?; else run "$MUT"; rc=$?; fi; a="$(snap "$H/Notes")"
+      if [ $run_as = MUT ]; then [ "$b" != "$a" ] && W=1 || W=0; else
+        if [ "$W" = 1 ]; then dok="[ $rc -eq 78 ]"; else dok="[ $rc -ne 78 ] && ! grep -q REFUSED '$T/err'"; fi
+        ok "[ \"\$b\" = \"\$a\" ] && $dok" "table $shape -> $tgt: git writes the vault=$W, guard rc=$rc, vault untouched, decision equals what git did"
+      fi
+    done
+  done
+done
+ok "true" "table complete"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]
