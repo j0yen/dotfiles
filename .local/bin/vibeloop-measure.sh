@@ -178,6 +178,23 @@ ROLLED_BACK_STATE="$(rolled_back_state_path)"
 # below uses these so its ~52G CARGO_TARGET_DIR never sits on the root
 # filesystem. tests/vibeloop-target-root.test.sh sources this file directly.
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/vibeloop-target-root.sh"
+# A1296 Notes safety: PRD_DIR and CRATE are final here (env, limits file and libs have all
+# run) and every later line writes git/ledger state under them. Refuse, before any effect, a
+# target that is the Notes vault by any route: realpath (symlink, .., trailing slash), inside
+# the vault tree (also a not-yet-existing path), or sharing the vault's git dir (dev:inode).
+_nv_gd() { git -C "$1" rev-parse --absolute-git-dir 2>/dev/null | { read -r d && stat -Lc '%d:%i' -- "$d" 2>/dev/null; }; }
+for _nv_var in PRD_DIR CRATE; do
+  _nv_t="$(realpath -m -- "${!_nv_var}" 2>/dev/null)" || _nv_t="${!_nv_var}"
+  _nv_a="$_nv_t"; while [ ! -d "$_nv_a" ] && [ "$_nv_a" != / ]; do _nv_a="$(dirname "$_nv_a")"; done
+  _nv_tg="$(_nv_gd "$_nv_a")"
+  for _nv_v in "$HOME/Notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}"; do
+    [ -n "$_nv_v" ] && [ -d "$_nv_v" ] || continue
+    _nv_r="$(realpath -- "$_nv_v" 2>/dev/null)" || continue; _nv_vg="$(_nv_gd "$_nv_r")"
+    if [ "$_nv_t" = "$_nv_r" ] || [ "${_nv_t#"$_nv_r"/}" != "$_nv_t" ] || { [ -n "$_nv_vg" ] && [ "$_nv_tg" = "$_nv_vg" ]; }; then
+      log "REFUSED: $_nv_var resolves to the Notes vault (A1296 Notes safety); no git or ledger effect run"; exit 78
+    fi
+  done
+done
 mkdir -p "$EVD" "$PROXY_EVD" "$(dirname "$CAL")"; [ -f "$CAL" ] || echo 2 > "$CAL"
 VIBELOOP_WATCHDOG_SECS="${VIBELOOP_WATCHDOG_SECS:-1200}"
 SYNTHORG_SEED="${SYNTHORG_SEED:-0}"                                          # PRD-mcphost-measure-comparable req 5: fixed, never wall-clock.
