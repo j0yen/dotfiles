@@ -55,8 +55,18 @@ mutate_v() {  # mutate_v <label> <sed expr> <FAIL pattern after 'FAIL vtg1 '>
   local d; d=$(mktemp -d "$th/mut.XXXXXX"); cp "$script" "$d/aide-verifier.sh"
   sed -i -E "$2" "$d/aide-verifier.sh"
   if cmp -s "$script" "$d/aide-verifier.sh"; then bad "$1: the mutation changed nothing"; return; fi
-  local mo; mo=$(HOME="$d" bash "$d/aide-verifier.sh" --selftest 2>&1)
-  printf '%s\n' "$mo" | grep -qF "FAIL vtg1 $3" && pass "$1: selftest case FAILS ($(printf '%s\n' "$mo" | grep -F "FAIL vtg1 $3" | head -n1 | cut -c1-120))" || { bad "$1: no FAIL for vtg1 $3"; printf '%s\n' "$mo" | grep -E '^(FAIL|selftest:)' | head -n 5; }
+  # run in the BACKGROUND like mutate (own mktemp HOME), so the seven mutant selftests overlap each other and the gate-lint mutants; mutate_v_report reads them after `wait`
+  ( HOME="$d" timeout 400 bash "$d/aide-verifier.sh" --selftest >"$d/mo.out" 2>&1; echo "rc=$?" >"$d/mo.rc" ) &
+  MUTV+=("$1"$'\x1f'"$3"$'\x1f'"$d")
+}
+MUTV=()
+mutate_v_report() {
+  wait
+  local e lbl pat d mo
+  for e in "${MUTV[@]}"; do
+    IFS=$'\x1f' read -r lbl pat d <<<"$e"; mo=$(cat "$d/mo.out" 2>/dev/null)
+    printf '%s\n' "$mo" | grep -qF "FAIL vtg1 $pat" && pass "$lbl: selftest case FAILS ($(printf '%s\n' "$mo" | grep -F "FAIL vtg1 $pat" | head -n1 | cut -c1-120))" || { bad "$lbl: no FAIL for vtg1 $pat"; printf '%s\n' "$mo" | grep -E '^(FAIL|selftest:)' | head -n 5; }
+  done
 }
 mutate_v "mv1 launch stops writing suite.txt" 's/^( *)printf .%s. "\$SUITE" >"\$DIR\/suite.txt" \|\| die 2 .*$/\1:/' '(v1)'
 mutate_v "mv2 launch line drops --settings/--disallowedTools" 's/ --settings "\$D\/settings.json" --disallowedTools %q %q --/ --/; s/"\$MODEL_ID" .Bash\(pkill:\*\). .Bash\(killall:\*\).$/"$MODEL_ID"/' '(v2)'
@@ -66,6 +76,7 @@ mutate_v "mv5 hook stops protecting meta/suite.txt" 's/^NAMES = r"\/\(meta\|suit
 mutate_v "mv6 template drops the no-replay sentence" 's/^   The merge gate admits only the one attached log whose CMD equals.*$/   (removed)/' '(v9)'
 mutate_v "mv7 prompt drops the pkill HARD CONSTRAINT" 's/^- NEVER pkill\/killall by pattern .*$/- (removed)/' '(v8)'
 mutate_report
+mutate_v_report
 # ---- vcap4: which unit states count toward the cap (ported from r7's closed dotfiles#71; fakes only, throwaway HOME) ----
 # The stub tells activating from deactivating: it honours the script's --state=a,b,c list by EXACT token, never by substring
 # (a substring match makes "activating" also match "deactivating", so dropping activating from the list could never fail).

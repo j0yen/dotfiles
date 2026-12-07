@@ -17,7 +17,7 @@ printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"$FAKE_DIR/sdrun.log"\n' >"$th/bin/f
 printf '#!/bin/bash\necho "{\\"ok\\":true,\\"room_mb\\":9000}"\n' >"$th/bin/fake-room"
 printf '#!/bin/bash\nexit 0\n' >"$th/bin/fake-bell"
 printf '#!/bin/bash\n[ "$1" = list ] && [ "$2" = --json ] && cat "$FAKE_DIR/rows.json"\nexit 0\n' >"$th/bin/fake-wmd"
-printf '#!/bin/bash\nprintf "%%s\\n" "%s"\n' "$H" >"$th/bin/gh"
+printf '#!/bin/bash\ncase " $* " in *" headRefOid,state "*) printf "%%s OPEN\\n" "%s";; *) printf "%%s\\n" "%s";; esac\n' "$H" "$H" >"$th/bin/gh"
 : >"$th/gate/wm_decide/__init__.py"
 printf '{"repo_tokens": {"j0yen/dotfiles": ["tests/*.test.sh EXIT=0"]}}\n' >"$th/gate/gen/merge-gate.json"
 printf 'def canon_agent(a):\n    return a\n' >"$th/gate/wm_decide/contract.py"

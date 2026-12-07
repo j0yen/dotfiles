@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Test: aide-launch.sh flips projects[$HOME].hasTrustDialogAccepted to true, keeps other keys, then execs the claude bin.
 set -u
+# the runner exports XDG_* under its own HOME; the fixture HOME must win (ctl-model-policy.sh reads ${XDG_CONFIG_HOME:-$HOME/.config})
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 d=$(mktemp -d); cj="$d/claude.json"
 # own HOME fixture: aide-launch.sh sources the fleet token conf under $HOME/.config/environment.d, absent on RB / a fresh HOME
 export HOME="$d/home"; mkdir -p "$HOME/.config/environment.d" "$HOME/.config/wm-decide"

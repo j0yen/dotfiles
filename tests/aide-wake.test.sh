@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # aide-wake (A7, approvals #127): Stop hook blocks once on pending work with no armed wake; check writes the idle alarm and pokes a known pane.
 set -uo pipefail
+# the runner exports XDG_* under its own HOME; the fixture HOME must win (ctl-model-policy.sh reads ${XDG_CONFIG_HOME:-$HOME/.config})
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 W="$here/.local/bin/aide-wake.sh"; H="$here/.claude/hooks/aide-wake-stop.sh"
 fail=0; ok() { echo "PASS $1"; }; bad() { echo "FAIL $1"; fail=1; }

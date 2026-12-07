@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Test: ctl-launch.sh --seat: ctl and ops are one identity (WM_SEAT=ctl, tmux `aide`, ~/.cache/aide); bld/rls get their own WM_SEAT, wake dir and tmux session; bad seat refused.
 set -u
+# the runner exports XDG_* under its own HOME; the fixture HOME must win (ctl-model-policy.sh reads ${XDG_CONFIG_HOME:-$HOME/.config})
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 d=$(mktemp -d); export HOME="$d/home"; mkdir -p "$HOME/.config/environment.d" "$HOME/.config/wm-decide"
 printf '%s\n' '{"ctl":{"model":"claude-sonnet-5-5","effort":"medium"}}' > "$HOME/.config/wm-decide/seat-model-hold.json"
 printf 'CLAUDE_CODE_OAUTH_TOKEN=fixture-not-a-token\n' > "$HOME/.config/environment.d/90-claude-oauth.conf"

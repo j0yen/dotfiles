@@ -28,6 +28,8 @@
 set -u
 usage() { echo "usage: r7-cargo-slot.sh [--cap-gb N] [--wait-s S] -- cargo <args> | --selftest | --check | --run-confined [--rw PATH]... -- <exe> [args...]  (--run-confined = userns-capable run, no bwrap)" >&2; }
 CONFINED=0; for a in "$@"; do [ "$a" = -- ] && break; [ "$a" = --run-confined ] && CONFINED=1; done   # the confined mode uses neither the bwrap lib nor the placement lib
+# usage errors are answered before any host library is sourced, so exit 2 holds on a host without the lib (the lib is host-installed, not in this repo)
+for a in "$@"; do [ "$a" = -- ] && break; [ "$a" = --rw ] && [ "$CONFINED" = 0 ] && { echo "r7-cargo-slot: --rw is only valid with --run-confined" >&2; usage; exit 2; }; done
 LIB=/home/jsy/.local/lib/hand-sandbox.sh; [ "$CONFINED" = 1 ] || . "$LIB" || { echo "r7-cargo-slot: sandbox lib missing ($LIB); refusing" >&2; exit 77; }
 PLACE=$(dirname "$(readlink -f "$0")")/../lib/r7-cargo-place.sh; [ -r "$PLACE" ] || PLACE=/home/jsy/.local/lib/r7-cargo-place.sh   # A681 root-device guard (shared with the cargo shim)
 [ "$CONFINED" = 1 ] || . "$PLACE" || { echo "r7-cargo-slot: placement lib missing ($PLACE); refusing" >&2; exit 77; }

@@ -4,6 +4,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 C="$HERE/.local/bin/director-event-consumer.py"
+export DIRECTOR_LIVE_HOME_FOR_TEST="$HOME"   # test seam: the consumer treats the fixture HOME as the live home (the runner HOME is a throwaway, not the passwd home)
 mkdir -p "$HOME/.cache/director-scratch"; T="$(mktemp -d "$HOME/.cache/director-scratch/t.XXXXXX")"; trap 'rm -rf "$T"' EXIT
 fails=0
 ok(){ echo "PASS $1"; }

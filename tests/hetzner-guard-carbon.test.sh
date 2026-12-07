@@ -20,8 +20,9 @@ chmod +x "$BASE/bin/curl"
 printf 'PERMANENT HETZNER BOXES ONLY\n' > "$BASE/claude.md"; printf 'dummy' > "$BASE/tok"
 nenv=0
 mk() { nenv=$((nenv+1)); R="$BASE/e$nenv"; mkdir -p "$R"; : > "$R/deletes"; }
+# far-future default so the test does not rot when the guard's own default premise date passes; EXP still overrides for the expiry case
 run() { env -i HOME="$R" PATH="$BASE/bin:$PATH" STUB_DIR="$R" HZG_STATE="$R/s" HZG_TOKEN="${TOK:-$BASE/tok}" HZG_PREMISE_FILE="${PF:-$BASE/claude.md}" \
-  WP_LIB="$here/../.local/lib/watcher-premise.sh" WP_STATE="$R/wp" WP_DECIDE_BIN=none-here ${EXP:+HZG_EXPIRES=$EXP} bash "$G" "$@" 2>&1; }
+  WP_LIB="$here/../.local/lib/watcher-premise.sh" WP_STATE="$R/wp" WP_DECIDE_BIN=none-here HZG_EXPIRES="${EXP:-2099-12-31T23:59:59}" bash "$G" "$@" 2>&1; }
 
 mk; out=$(run); rc=$?
 [ $rc = 0 ] && [ "$(wc -l < "$R/deletes")" = 1 ] && grep -q '/v1/servers/99$' "$R/deletes" && ! grep -qE '/v1/servers/[123]( |$)' "$R/deletes"; ok "deletes only the non-fleet server" $?
@@ -36,6 +37,6 @@ mk; TOK="$R/none" run >/dev/null; rc=$?; [ $rc = 0 ] && [ "$(wc -l < "$R/deletes
 out=$(run --staleness); rc=$?; [ $rc = 1 ] && printf '%s' "$out" | grep -q '"hetzner_guard_carbon_alarm":true' && printf '%s' "$out" | grep -q '"status":"no-token"'; ok "no token -> staleness alarm true, status no-token ($out)" $?
 mk; run >/dev/null; echo $(( $(date +%s) - 3600 )) > "$R/s/last_ok"; run --staleness >/dev/null; [ $? = 1 ]; ok "old last_ok -> staleness alarm" $?
 mk; run --staleness >/dev/null; [ $? = 1 ]; ok "never ran -> staleness alarm" $?
-bash "$G" --selftest | grep -q 'SELFTEST ok'; ok "--selftest" $?
+HZG_EXPIRES="${EXP:-2099-12-31T23:59:59}" bash "$G" --selftest | grep -q 'SELFTEST ok'; ok "--selftest" $?
 u="$here/../.config/systemd/user"; grep -q 'hetzner-fixed-fleet-guard-carbon.sh' "$u/hetzner-fixed-fleet-guard.service" && grep -q 'OnUnitActiveSec=5min' "$u/hetzner-fixed-fleet-guard.timer" && grep -q 'WantedBy=timers.target' "$u/hetzner-fixed-fleet-guard.timer"; ok "units wired" $?
 echo "hetzner-guard-carbon: $((n-fail))/$n passed"; [ "$fail" = 0 ]

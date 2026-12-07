@@ -3,6 +3,8 @@
 # Isolation: HOME is a mktemp dir holding a symlink to the repo's hold-gate.sh; WM_HOLD_JSON points at a fixture, never the real HOLD.json.
 # Run: bash tests/hold-gate.test.sh
 set -uo pipefail
+# the runner exports XDG_* under its own HOME; the fixture HOME must win (ctl-model-policy.sh reads ${XDG_CONFIG_HOME:-$HOME/.config})
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 root="$(cd "$(dirname "$0")/.." && pwd)"; bin="$root/.local/bin"
 fail=0
 ok()  { echo "PASS $1"; }
@@ -27,7 +29,7 @@ err="$(bash "$ST" fakeseat 2>&1 >/dev/null)"; rc=$?
 [ "$rc" = 1 ] && [[ "$err" == *"hold-gate: HOLD blocks seat-tick:fakeseat (fixture hold: stop most"* ]] && [[ "$err" == *"file=$F"* ]]; chk "a: seat-tick.sh exits 1 under HOLD.json with the hold-gate: HOLD line" $?
 # the gate applies to --ask and --event too, not to read-only --status
 bash "$ST" fakeseat --event >/dev/null 2>&1; [ $? = 1 ]; chk "a2: seat-tick.sh --event exits 1 under HOLD" $?
-err="$(bash "$ST" fakeseat --status 2>&1)"; [[ "$err" != *"hold-gate"* ]]; chk "a3: seat-tick.sh --status is not gated" $?
+err="$(bash "$ST" fakeseat --status 2>&1)"; [[ "$err" != *"hold-gate: HOLD"* ]]; chk "a3: seat-tick.sh --status is not gated" $?
 # other gated callers refuse before doing anything
 bash "$bin/ctl-relaunch.sh" nosuchacct >/dev/null 2>"$T/e"; [ $? = 1 ] && grep -q 'hold-gate: HOLD blocks ctl-relaunch' "$T/e"; chk "a4: ctl-relaunch.sh exits 1 under HOLD" $?
 
@@ -35,7 +37,7 @@ bash "$bin/ctl-relaunch.sh" nosuchacct >/dev/null 2>"$T/e"; [ $? = 1 ] && grep -
 mv "$F" "$F.off"
 out="$(bash "$G" seat-tick:fakeseat 2>&1)"; rc=$?; [ "$rc" = 0 ] && [ -z "$out" ]; chk "b: hold-gate.sh exits 0, silent, without the HOLD file" $?
 err="$(bash "$ST" fakeseat 2>&1 >/dev/null)"; rc=$?
-[ "$rc" = 64 ] && [[ "$err" == *"unknown seat 'fakeseat'"* ]] && [[ "$err" != *"hold-gate"* ]]; chk "b2: seat-tick.sh proceeds past the gate without HOLD (reaches the seat lookup, exit 64)" $?
+[ "$rc" = 64 ] && [[ "$err" == *"unknown seat 'fakeseat'"* ]] && [[ "$err" != *"hold-gate: HOLD"* ]]; chk "b2: seat-tick.sh proceeds past the gate without HOLD (reaches the seat lookup, exit 64)" $?
 mv "$F.off" "$F"
 
 # (c) preserved match

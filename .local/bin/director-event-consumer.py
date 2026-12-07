@@ -46,7 +46,9 @@ import sys
 import time
 
 HOME = os.path.expanduser("~")
-PW_HOME = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)   # the account's home; $HOME can be a scratch dir inside a unit
+# the account's home; $HOME can be a scratch dir inside a unit. Test seam: DIRECTOR_LIVE_HOME_FOR_TEST, honoured ONLY when set and non-empty,
+# lets a hermetic runner (throwaway passwd-home-less HOME) name its fixture home as the live home; real units never set it, so the guard is unchanged.
+PW_HOME = os.path.realpath(os.environ.get("DIRECTOR_LIVE_HOME_FOR_TEST") or pwd.getpwuid(os.getuid()).pw_dir)
 STATE = os.environ.get("DIRECTOR_STATE") or os.path.join(HOME, ".local/state/director-consumer")
 EVENTS_LOG = os.environ.get("DIRECTOR_EVENTS_LOG") or os.path.join(HOME, ".cache/fleet-dash/hermes-events.log")
 HOLD_GATE = os.environ.get("HOLD_GATE") or os.path.join(HOME, ".local/bin/hold-gate.sh")

@@ -2,6 +2,8 @@
 # ctl-launch.sh --lane (aide-lanes step 3; the launcher is ctl-launch.sh since 2026-11-06, aide-launch.sh = shim, hermes-handover 2.1): main default, 65 without the lane-branch marker, ROOM check (75) for non-main only, 64 bad name.
 # Throwaway HOME, stub claude binary (prints WM_SEAT / WM_AIDE_LANE by name and the args), never a real claude.
 set -u
+# the runner exports XDG_* under its own HOME; the fixture HOME must win (ctl-model-policy.sh reads ${XDG_CONFIG_HOME:-$HOME/.config})
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 L="$(cd "$(dirname "$0")/.." && pwd)/.local/bin/ctl-launch.sh"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 fail=0; ok() { echo "PASS $1"; }; bad() { echo "FAIL $1"; fail=1; }
