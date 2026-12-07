@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests for ctl-dispatch-claim.sh (A1210): isolated dirs, stub worker, no systemd, no real notices
 set -u
-S="${CDC:-$HOME/.local/bin/ctl-dispatch-claim.sh}"; T="$(mktemp -d)"; p=0; f=0
+S="${CDC:-$(cd "$(dirname "$0")/.." && pwd)/.local/bin/ctl-dispatch-claim.sh}"; T="$(mktemp -d)"; p=0; f=0
 ck(){ if eval "$2"; then p=$((p+1)); echo "PASS $1"; else f=$((f+1)); echo "FAIL $1"; fi; }
 export DP_FEEDBACK="$T/fb" DP_STATE="$T/st" DP_NOTIFY=none DP_STALE=1
 mkdir -p "$T/fb"

@@ -20,6 +20,10 @@ claude-build.timer	mechanical	fleet	no	yes
 claude-vibeloop-digest.service	mechanical	fleet	no	no
 claude-vibeloop-measure.service	mechanical	fleet	no	no
 claude-vibeloop.service	mechanical	fleet	no	no
+ctl-asks-sync.service	mechanical	fleet	no	no
+ctl-asks-sync.timer	mechanical	fleet	no	yes
+ctl-dispatch.service	launching	hermes	yes	no
+ctl-dispatch.timer	launching	hermes	yes	yes
 ctl-event-bridge.service	mechanical	fleet	no	yes
 ctl-silence-recover.service	mechanical	fleet	yes	no
 ctl-silence-recover.timer	mechanical	fleet	no	yes
@@ -46,6 +50,8 @@ grand-loop.service	mechanical	fleet	no	no
 grand-loop.timer	mechanical	fleet	no	yes
 hand-pr-land-driver.service	launching	hermes	yes	no
 hand-pr-land-driver.timer	launching	hermes	yes	yes
+handover-monitor.service	mechanical	fleet	no	no
+handover-monitor.timer	mechanical	fleet	no	yes
 hetzner-fixed-fleet-guard.service	mechanical	fleet	no	no
 hetzner-fixed-fleet-guard.timer	mechanical	fleet	no	yes
 land-red-hold.service	mechanical	fleet	no	no
