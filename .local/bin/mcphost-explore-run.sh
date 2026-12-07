@@ -77,15 +77,18 @@ WORK="${EXPLOREFIRST_WORK:-}"
 
 # >>> A1296 Notes safety guard (begin) >>>
 # This script runs git writes (pull/add/commit/push) and file writes under
-# PRD_DIR/LOG/WORK/TMPDIR, and reads CRATE. None of those may reach the Notes
-# vault (the reviewed activation contract owns it) by any route: env override,
-# symlink, "..", subdirectory, linked worktree, core.worktree, git metadata
-# kept inside the vault, a symlinked evidence/ledger parent, or a push URL that
-# names the vault. The guard decides BEFORE any write (no mkdir/mktemp/log
-# line); its refusal goes to stderr only. A host with no vault passes.
+# PRD_DIR/LOG/WORK/TMPDIR and the release-build dirs, and reads CRATE. None of
+# those may reach the Notes vault (the reviewed activation contract owns it)
+# by any route: env override, symlink (including a dangling or pre-existing
+# symlink at a derived path), "..", subdirectory, linked worktree,
+# core.worktree, git metadata inside or symlinked into the vault, or a pull/push
+# destination naming the vault. The guard decides BEFORE any write (no
+# mkdir/mktemp/log line; its own git probes run read-only with tracing off);
+# refusal goes to stderr only. A host with no vault passes.
 # Accepted limits: bind mounts of a vault subtree, hardlinked output files,
-# check-versus-use races, SYN (read/exec only), GIT_CONFIG_GLOBAL/SYSTEM files.
-for _gv in $(compgen -e | grep -E '^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|CONFIG_(COUNT|PARAMETERS|KEY_.*|VALUE_.*))$'); do unset "$_gv"; done
+# check-versus-use races, SYN (executed, not written), GIT_CONFIG_GLOBAL/SYSTEM
+# files and git hooks, pushInsteadOf rewrites of an unregistered raw URL.
+for _gv in $(compgen -e | grep -E '^GIT_(TRACE.*|DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|CONFIG_(COUNT|PARAMETERS|KEY_.*|VALUE_.*))$'); do unset "$_gv"; done
 _nvaults=()
 for _v in "$HOME/Notes" "$HOME/repos/notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}"; do
   [ -n "$_v" ] && [ -d "$_v" ] && _nvaults+=("$(realpath -- "$_v")")
@@ -93,8 +96,9 @@ done
 _nin() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }   # $1 equals/inside $2
 _nid() { stat -Lc %d:%i -- "$1" 2>/dev/null; }
 _nrefuse() { echo "mcphost-explore-run: refusing: $1 resolves to the Notes vault (A1296 Notes safety)" >&2; exit 64; }
-_ngit() { git -C "$1" rev-parse --path-format=absolute "$2" 2>/dev/null; }
-notes_path_guard() { # $1=name $2=path: resolved path, or any ancestor, is a vault
+_ngit() { git --no-optional-locks -C "$1" rev-parse --path-format=absolute "$2" 2>/dev/null; }
+_ncfg() { git --no-optional-locks -C "$1" config --get "$2" 2>/dev/null; }
+notes_path_guard() { # $1=name $2=path: resolved path (longest existing prefix + rest), or any ancestor, is a vault
   local t a vr
   t="$(realpath -m -- "$2" 2>/dev/null)" || return 0
   for vr in "${_nvaults[@]}"; do
@@ -107,41 +111,77 @@ notes_path_guard() { # $1=name $2=path: resolved path, or any ancestor, is a vau
     done
   done
 }
-notes_repo_guard() { # $1=name $2=dir $3=check-push(1/0): git identity of the target
-  local a r u p vr x vgc
+notes_children_guard() { # $1=name $2=dir: every existing child (incl. dangling symlinks) of a write root
+  local c
+  [ -d "$2" ] || return 0
+  while IFS= read -r -d '' c; do notes_path_guard "$1" "$c"; done < <(find "$2" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+}
+notes_url_guard() { # $1=name $2=target-dir $3=remote URL or path
+  local u="$3" p
+  case "$u" in
+    file://*) p="${u#file://}"; p="${p#localhost}"; p="$(printf '%b' "$(printf '%s' "$p" | sed 's/%\(..\)/\\x\1/g')")" ;;
+    *://*) return 0 ;;
+    /*|./*|../*) p="$u" ;;
+    *:*) return 0 ;;
+    *) p="$u" ;;
+  esac
+  case "$p" in /*) ;; *) p="$2/$p" ;; esac
+  notes_path_guard "$1 destination" "$p"; notes_repo_guard "$1 destination" "$p" 0
+}
+notes_repo_guard() { # $1=name $2=dir $3=check-remotes(1/0): git identity of the target
+  local a vr x vgc gc cur pullr pushr r u l
   a="$(realpath -m -- "$2" 2>/dev/null)" || return 0
   while [ ! -d "$a" ] && [ "$a" != / ]; do a="$(dirname "$a")"; done
-  [ -n "$(_ngit "$a" --git-common-dir)" ] || return 0
+  gc="$(_ngit "$a" --git-common-dir)"
+  [ -n "$gc" ] || return 0
   for vr in "${_nvaults[@]}"; do
     vgc="$(_ngit "$vr" --git-common-dir)"
-    for x in "$(_ngit "$a" --git-common-dir)" "$(_ngit "$a" --git-dir)" "$(_ngit "$a" --show-toplevel)"; do
+    for x in "$gc" "$(_ngit "$a" --git-dir)" "$(_ngit "$a" --show-toplevel)"; do
       [ -n "$x" ] || continue
       x="$(realpath -m -- "$x")"
       _nin "$x" "$vr" && _nrefuse "$1"
       [ -n "$vgc" ] && [ "$(_nid "$x")" = "$(_nid "$vgc")" ] && _nrefuse "$1"
     done
-    [ -n "$vgc" ] && [ "$(_nid "$(_ngit "$a" --git-common-dir)")" = "$(_nid "$vgc")" ] && _nrefuse "$1"
+  done
+  # git metadata symlinked out of the repository (e.g. objects -> vault objects)
+  for x in "$(_ngit "$a" --git-dir)" "$gc"; do
+    while IFS= read -r -d '' l; do notes_path_guard "$1 git metadata" "$l"; done < <(find "$x" -maxdepth 3 -type l -print0 2>/dev/null)
   done
   [ "${3:-0}" = 1 ] || return 0
-  for r in $(git -C "$a" remote 2>/dev/null) $(git -C "$a" config --get-regexp '^branch\..*\.pushremote$' 2>/dev/null | awk '{print $2}') $(git -C "$a" config remote.pushdefault 2>/dev/null); do
-    for u in $(git -C "$a" remote get-url --all --push "$r" 2>/dev/null || echo "$r"); do
-      case "$u" in file://*) p="${u#file://}" ;; *://*|*:*) continue ;; *) p="$u" ;; esac
-      case "$p" in /*) ;; *) p="$a/$p" ;; esac
-      notes_path_guard "$1 push destination" "$p"
-      notes_repo_guard "$1 push destination" "$p" 0
-    done
+  # only the remotes this script actually pulls from / pushes to
+  cur="$(git --no-optional-locks -C "$a" symbolic-ref -q --short HEAD 2>/dev/null)"
+  pullr="$(_ncfg "$a" "branch.$cur.remote")"; pullr="${pullr:-origin}"
+  pushr="$(_ncfg "$a" "branch.$cur.pushRemote")"
+  [ -n "$pushr" ] || pushr="$(_ncfg "$a" remote.pushDefault)"
+  [ -n "$pushr" ] || pushr="$pullr"
+  for r in "$pullr" "$pushr"; do
+    if git --no-optional-locks -C "$a" remote get-url "$r" >/dev/null 2>&1; then
+      for l in "" --push; do
+        while IFS= read -r u; do notes_url_guard "$1" "$a" "$u"; done < <(git --no-optional-locks -C "$a" remote get-url --all $l "$r" 2>/dev/null)
+      done
+    else   # not a configured remote: git treats the value as a URL/path itself
+      notes_url_guard "$1" "$a" "$r"
+      notes_url_guard "$1" "$a" "$(git --no-optional-locks -C "$a" ls-remote --get-url "$r" 2>/dev/null)"
+    fi
   done
 }
 notes_guard_all() {
   [ "${#_nvaults[@]}" -gt 0 ] || return 0
   local n p
   notes_path_guard PRD_DIR "$PRD_DIR"; notes_repo_guard PRD_DIR "$PRD_DIR" 1
-  notes_path_guard CRATE "$CRATE";     notes_repo_guard CRATE "$CRATE" 1
-  for p in LOG:"$LOG" LOG_DIR:"$(dirname "$LOG")" EVD:"$EVD" WEEKS_DIR:"$WEEKS_DIR" LEDGER:"$LEDGER" \
-           LEDGER_DIR:"$(dirname "$LEDGER")" DREAM_LOG:"$DREAM_LOG" DREAM_LOG_DIR:"$(dirname "$DREAM_LOG")" \
-           WORK:"$WORK" TMPDIR:"${TMPDIR:-/tmp}"; do
+  notes_path_guard CRATE "$CRATE";     notes_repo_guard CRATE "$CRATE" 0
+  for p in LOG:"$LOG" LOG_DIR:"$(dirname "$LOG")" EVD:"$EVD" WEEKS_DIR:"$WEEKS_DIR" WEEK_MARKER:"$WEEKS_DIR/$(iso_week)" \
+           LEDGER:"$LEDGER" LEDGER_DIR:"$(dirname "$LEDGER")" DREAM_LOG:"$DREAM_LOG" DREAM_LOG_DIR:"$(dirname "$DREAM_LOG")" \
+           WORK:"$WORK" WORK_RUN:"$WORK/explore-run" WORK_PACK:"$WORK/pack" TMPDIR:"${TMPDIR:-/tmp}"; do
     n="${p%%:*}"; [ -n "${p#*:}" ] && notes_path_guard "$n" "${p#*:}"
   done
+  notes_children_guard EVD "$EVD"; notes_children_guard WEEKS_DIR "$WEEKS_DIR"
+  [ -n "$WORK" ] && notes_children_guard WORK "$WORK"
+  if [ -z "${EXPLOREFIRST_MCPHOST_BIN:-}" ]; then   # release-build destinations (vibeloop-target-root.sh)
+    . "$HERE/../lib/vibeloop-target-root.sh"
+    notes_path_guard BUILD_WORKTREE_ROOT "$HOME/.cache/vibeloop-build"; notes_children_guard BUILD_WORKTREE_ROOT "$HOME/.cache/vibeloop-build"
+    notes_path_guard BUILD_TARGET_ROOT "$(cargo_target_root)"; notes_children_guard BUILD_TARGET_ROOT "$(cargo_target_root)"
+  fi
 }
 notes_guard_all
 # <<< A1296 Notes safety guard (end) <<<
