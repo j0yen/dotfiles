@@ -245,6 +245,11 @@ c_pdnewsrc() { local P="$H/Documents/PRDs"; rm -rf -- "${P:?}"; mkdir -p "$P/vib
 c_pullsym()  { PULLOK=1; local P="$H/Documents/PRDs" W; mk_origin; W="$T/$CASE/w"; ln -s "$H/Notes/ledger-target" "$W/vibeloop/measure-ledger.md"; git -C "$W" add vibeloop/measure-ledger.md; git -C "$W" "${GI[@]}" commit -q -m link; git -C "$W" push -q origin main; XP=("$H/Notes/ledger-target"); }   # the script's own pull introduces the symlink
 c_modcfg()   { GO=1; local P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub; : > "$H/Notes/modcfg"; mv "$P/.git/modules/sub/config" "$H/Notes/modcfg"; ln -s "$H/Notes/modcfg" "$P/.git/modules/sub/config"; }
 
+c_btrslash() { PULLOK=1; local sha; sha="$(git -C "$H/wintermute/mcphost" rev-parse HEAD)"; git -C "$H/wintermute/mcphost" tag release/v0.1.0; printf 'main=%s last_pass=%s deployed=oldsha drift=1\n' "$sha" "$sha" > "$H/doctor-ok"
+  ENVARGS=(BUILD_TARGET_ROOT="../../../../Notes"); XP=("$H/Notes/vibeloop-build-release/v0.1.0/release/mcphost"); }   # tag release/v0.1.0 nests the build checkout one level deeper: the vault only from the REAL checkout
+c_logsfile() { local P="$H/Documents/PRDs"; mkdir -p "$H/extlogs2"; mv "$P/.git/logs" "$H/extlogs2/l"; mv "$H/extlogs2/l/refs/heads/main" "$H/Notes/mainlog"; ln -s "$H/Notes/mainlog" "$H/extlogs2/l/refs/heads/main"; ln -s "$H/extlogs2/l" "$P/.git/logs"; XP=("$H/Notes/mainlog"); }   # logs -> safe dir whose reflog FILE links into the vault
+c_pdauto2()  { pdbase; git -C "$H/Documents/PRDs" config push.autoSetupRemote true; git -C "$H/Documents/PRDs" config branch.review.merge refs/heads/other; XR=(refs/heads/review); }   # merge without remote = no upstream, autoSetup applies
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -276,7 +281,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg btrslash logsfile pdauto2 nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -458,6 +463,16 @@ mkdir -p "$P/.git/modules/sub/info"; rm -f "$P/.git/modules/sub/info/exclude"; l
 ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" "a SUBMODULE git dir's info/exclude symlinked to a read-only vault file: exemption judged relative to that module git dir, not refused"
 setup_home bad_modlog; P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub; : > "$H/Notes/modlog"; mkdir -p "$P/.git/modules/sub/logs"; ln -sfn "$H/Notes/modlog" "$P/.git/modules/sub/logs/HEAD"; run "$REAL"
 ok "[ $? -eq 78 ] && grep -q REFUSED '$T/err'" "a SUBMODULE git dir's logs/HEAD symlinked into the vault: still refused"
+
+# --- round 14 ---
+ok "grep -qF 'local wt=\"\$HOME/.cache/vibeloop-build/mcphost-\$built\"' '$here/.local/lib/vibeloop-target-root.sh' && grep -qF 'tdir=\"\$(cargo_target_root)/vibeloop-build-\$built\"' '$here/.local/lib/vibeloop-target-root.sh' && grep -qF '_nv_build_wt() { printf' '$REAL'" "no drift: the guard derives the build checkout and target dir with the same expressions as build_tag_worktree"
+setup_home okslash; sha="$(git -C "$H/wintermute/mcphost" rev-parse HEAD)"; git -C "$H/wintermute/mcphost" tag release/v0.1.0; printf 'main=%s last_pass=%s deployed=oldsha drift=1\n' "$sha" "$sha" > "$H/doctor-ok"; mkdir -p "$H/safe-ctr"; ENVARGS=(BUILD_TARGET_ROOT="../../../../safe-ctr"); b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ -x '$H/safe-ctr/vibeloop-build-release/v0.1.0/release/mcphost' ]" "tag release/v0.1.0 with a relative BUILD_TARGET_ROOT that is safe from the real nested checkout: not refused, the build lands in the safe dir"
+setup_home okinfolink; P="$H/Documents/PRDs"; echo '*.tmp' > "$H/Notes/shared-ignore"; mkdir -p "$H/extinfo"; rm -rf -- "${P:?}/.git/info"; ln -s "$H/Notes/shared-ignore" "$H/extinfo/exclude"; ln -s "$H/extinfo" "$P/.git/info"; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" ".git/info -> a safe dir whose exclude links to a read-only vault file: exemption applies by the LOGICAL path info/exclude, not refused"
+setup_home bad_infoother; P="$H/Documents/PRDs"; : > "$H/Notes/notexcl"; mkdir -p "$H/extinfo"; rm -rf -- "${P:?}/.git/info"; ln -s "$H/Notes/notexcl" "$H/extinfo/refs-like"; ln -s "$H/extinfo" "$P/.git/info"; run "$REAL"
+ok "[ $? -eq 78 ] && grep -q REFUSED '$T/err'" ".git/info -> a safe dir containing a NON-exempt link (info/refs-like) into the vault: refused"
+pdsucc "autoSetupRemote with an existing mismatched upstream" "git -C $P config push.autoSetupRemote true" "git -C $P config branch.review.remote origin" "git -C $P config branch.review.merge refs/heads/other"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]

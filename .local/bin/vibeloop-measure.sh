@@ -237,9 +237,9 @@ _nv_exempt() { # $1=symlink path $2=git-dir root (resolved): a read-only file re
 }
 _nv_close() { # $1=label $2=dir [$3=meta]: symlink CLOSURE. Scan the dir for symlinks (any depth); each must not resolve into a vault, and
   # each directory symlink is itself followed (visited set on dev:inode, 400-dir bound). Any scan error/timeout/bound refuses.
-  local -a work=("$2") ls=(); local d r l t id n=0 w rootr=
+  local -a work=("$2") workl=("") ls=(); local d dl r l ll t id n=0 w rootr=
   while [ "${#work[@]}" -gt 0 ]; do
-    d="${work[0]}"; work=("${work[@]:1}"); r="$(_nv_rp "$d")"
+    d="${work[0]}"; work=("${work[@]:1}"); dl="${workl[0]}"; workl=("${workl[@]:1}"); r="$(_nv_rp "$d")"; dl="${dl:-$r}"
     _nv_hit "$r" && _nv_refuse "$1"; _nv_hitid "$r" && _nv_refuse "$1"
     [ -d "$r" ] || continue
     for w in "${_nv_walked[@]}"; do _nv_in "$r" "$w" && continue 2; done
@@ -248,10 +248,10 @@ _nv_close() { # $1=label $2=dir [$3=meta]: symlink CLOSURE. Scan the dir for sym
     mapfile -d '' -t ls < <(timeout 60 "${_nv_nice[@]}" find -P "$r" -type l -print0 2>/dev/null; [ $? -eq 0 ] || printf 'NV-FAIL\0')
     for l in "${ls[@]}"; do
       [ "$l" = NV-FAIL ] && _nv_refuse "$1 (symlink scan failed or timed out; unverified tree)"
-      t="$(_nv_rp "$l")"
-      if [ "${3:-}" = meta ] && [ "$r" = "$rootr" ] && [ ! -d "$t" ] && _nv_exempt "$l" "$rootr"; then continue; fi   # read-only file reference at an anchored metadata path
+      t="$(_nv_rp "$l")"; ll="$dl${l#"$r"}"   # ll = the LOGICAL path (as seen from the root before any directory link was followed)
+      if [ "${3:-}" = meta ] && [ ! -d "$t" ] && _nv_exempt "$ll" "$rootr"; then continue; fi   # read-only file reference at an anchored LOGICAL metadata path
       _nv_hit "$t" && _nv_refuse "symlink $l below $1"; _nv_hitid "$l" && _nv_refuse "symlink $l below $1"
-      [ -d "$t" ] && work+=("$t")
+      [ -d "$t" ] && { work+=("$t"); workl+=("$ll"); }
     done
   done
 }
@@ -312,7 +312,11 @@ _nv_rewrite() { # $1=repo dir $2=raw url -> url after git's own rewriting for a 
   done
   printf '%s' "$u"
 }
-_nv_prn=''; _nv_nopush=0
+_nv_prn=''; _nv_nopush=0; _nv_built=''
+# the build checkout and cargo target dir EXACTLY as build_tag_worktree derives them (vibeloop-target-root.sh; a test asserts the lib still uses these
+# expressions), parameterised by the real `built` once it is known (a tag such as release/v0.1.0 gives a nested path)
+_nv_build_wt() { printf '%s' "$HOME/.cache/vibeloop-build/mcphost-$1"; }
+_nv_build_td() { printf '%s' "$(cargo_target_root)/vibeloop-build-$1"; }
 _nv_nlscan() { # $1=label $2=dir $3=gx: DESIGN DECISION (fail closed): any destination-bearing config value containing a newline or CR is refused,
   # so no value can ever be split into several destinations; a newline in such a value is never legitimate here
   local rec v
@@ -332,8 +336,11 @@ _nv_canpush() { # $1=dir $2=branch $3=remote $4=remote-is-a-configured-name: can
   case "$pd" in
     nothing) return 1;;
     upstream) [ -n "$bm" ] || [ "$am" = true ];;
-    simple) [ "$am" = true ] && return 0; [ "$r" != "${bru:-origin}" ] && return 0   # triangular: behaves like current
-            [ "$bru" = "$r" ] && [ "$bm" = "refs/heads/$br" ];;
+    simple) if [ -z "$bru" ] || [ -z "$bm" ]; then   # no usable upstream (observed: merge without remote counts as none): autoSetupRemote creates it
+              [ "$am" = true ] && return 0; [ "$r" != "${bru:-origin}" ]; return   # else only a triangular push (like current) can write
+            fi
+            [ "$r" != "$bru" ] && return 0                                      # upstream exists: autoSetupRemote does NOT apply; triangular behaves like current
+            [ "$bm" = "refs/heads/$br" ];;                                      # same remote: upstream name must match
     *) return 0;;   # current, matching, unknown: may write (conservative)
   esac
 }
@@ -394,14 +401,14 @@ _nv_check_all() { # every identity/closure check below, re-runnable: it is calle
   #   wev   cwd + $SYN (`cd $SYN && synthorg consume --out $WORK_EVD/...`)         -> WORK_EVD and its measure/proxy/noise-floor children
   #   build cwd + the build checkout (`rm -rf $tdir` here, `cd $wt && cargo build`) -> cargo target root and vibeloop-build-*
   #   git   cwd + every `git -C` directory (PRD_DIR CRATE SYN)                       -> GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
-  _nv_bc="$(_nv_rp "$PWD")"; _nv_bp="$(_nv_rp "$PRD_DIR")"; _nv_bk="$(_nv_rp "$CRATE")"; _nv_bs="$(_nv_rp "$SYN")"; _nv_bw="$(_nv_rp "$HOME/.cache/vibeloop-build/mcphost-x")"
+  _nv_bc="$(_nv_rp "$PWD")"; _nv_bp="$(_nv_rp "$PRD_DIR")"; _nv_bk="$(_nv_rp "$CRATE")"; _nv_bs="$(_nv_rp "$SYN")"; _nv_bw="$(_nv_rp "$(_nv_build_wt "${_nv_built:-x}")")"
   _nv_exp() { local b bs; case "$1" in cwd) bs=("$_nv_bc");; prd) bs=("$_nv_bc" "$_nv_bp");; wev) bs=("$_nv_bc" "$_nv_bs");; build) bs=("$_nv_bc" "$_nv_bw");; *) bs=("$_nv_bc" "$_nv_bp" "$_nv_bk" "$_nv_bs");; esac
     case "$2" in /*) printf '%s\0' "$2";; *) for b in "${bs[@]}"; do printf '%s\0' "$(_nv_rp "$b/$2")"; done;; esac; }
   # exact destinations (and the directories above them): symlinked components resolved on the longest existing prefix
   for _nv_p in cwd:"$PRD_DIR" cwd:"$PRD_DIR/vibeloop" cwd:"$PRD_DIR/evidence" cwd:"$PRD_DIR/evidence/mcp-host" cwd:"$CRATE" cwd:"$MLEDGER" prd:"$EVD" prd:"$EVD/LATEST" prd:"$PROXY_EVD" \
       cwd:"$BASELINE" cwd:"$NOISE_FLOOR" prd:"$CL" cwd:"$LOG" cwd:"$(dirname "$LOG")" wev:"$WORK_EVD" wev:"$WORK_EVD/measure" wev:"$WORK_EVD/proxy" wev:"$WORK_EVD/noise-floor" cwd:"$DEPLOY" cwd:"$SYN" \
       cwd:"$SYN/runs" cwd:"$SYN/runs/mcp-host-project-consume" cwd:"$CAL" cwd:"$(dirname "$CAL")" cwd:"$_nv_cfg" cwd:"$_nv_cfg/harness-verified" cwd:"$_nv_cfg/harness-probe-last" \
-      cwd:"$_nv_cfg/measure-cycle-skips" cwd:"$HOME/.cache/vibeloop" cwd:"$HOME/.cache/vibeloop/harness-probe" cwd:"$HOME/.cache/vibeloop-build" build:"$(cargo_target_root)" \
+      cwd:"$_nv_cfg/measure-cycle-skips" cwd:"$HOME/.cache/vibeloop" cwd:"$HOME/.cache/vibeloop/harness-probe" cwd:"$HOME/.cache/vibeloop-build" build:"$(cargo_target_root)" cwd:"$(_nv_build_wt "${_nv_built:-x}")" build:"$(_nv_build_td "${_nv_built:-x}")" \
       cwd:"$_nv_lock" cwd:"$(dirname "$_nv_lock")" cwd:"$ROLLED_BACK_STATE" cwd:"$(dirname "$ROLLED_BACK_STATE")"; do
     while IFS= read -r -d '' _nv_q; do _nv_hit "$(_nv_rp "$_nv_q")" && _nv_refuse "derived write path ${_nv_p#*:}"; done < <(_nv_exp "${_nv_p%%:*}" "${_nv_p#*:}")
   done
@@ -574,6 +581,10 @@ if [ "${target%% *}" = redeploy ]; then
     exit 0
   fi
   built="${rel_tag#v}"
+# >>> A1296 NOTES RECHECK
+  # the real checkout / target dir names are known only now (the tag can contain path separators): re-run the complete check with them
+  _nv_built="$built"; _nv_check_all
+# <<< A1296 NOTES RECHECK
   log "hub behind: last_pass $rel_tag ($lp_sha) ahead of deployed ($doc_deployed) — building the tag"
   # PRD-build-worktree-targets-off-root: CARGO_TARGET_DIR lives under
   # cargo_target_root() (off the root filesystem), not under the worktree
