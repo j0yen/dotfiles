@@ -212,7 +212,7 @@ _nv_roots=(); _nv_ids=(); _nv_rootdirs=()
 for _nv_v in "$HOME/Notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}" "$HOME/repos/notes"; do
   [ -n "$_nv_v" ] && [ -d "$_nv_v" ] || continue
   _nv_roots+=("$(_nv_rp "$_nv_v")"); _nv_rootdirs+=("$(_nv_rp "$_nv_v")"); _nv_ids+=("$(_nv_id "$_nv_v")"); _nv_meta "$_nv_v" v
-  for _nv_x in "$_nv_gd" "$_nv_cd"; do [ -n "$_nv_x" ] && { _nv_roots+=("$_nv_x"); _nv_ids+=("$(_nv_id "$_nv_x")"); }; done
+  for _nv_x in "$_nv_gd" "$_nv_cd"; do [ -n "$_nv_x" ] && { _nv_roots+=("$_nv_x"); _nv_rootdirs+=("$_nv_x"); _nv_ids+=("$(_nv_id "$_nv_x")"); }; done
 done
 _nv_hit() { local r; for r in "${_nv_roots[@]}"; do _nv_in "$1" "$r" && return 0; done; return 1; }
 _nv_hitid() { # the path, or ANY existing ancestor of its physical location, has the dev:inode of a vault root / vault git dir (aliases of every spelling)
@@ -360,7 +360,8 @@ _nv_canpush() { # $1=dir $2=branch $3=remote $4=remote-is-a-configured-name: can
   bru="$($_nv_gx -C "$d" config --get "branch.$br.remote" 2>/dev/null)"; bm="$($_nv_gx -C "$d" config --get "branch.$br.merge" 2>/dev/null)"
   case "$pd" in
     nothing) return 1;;
-    upstream) [ -n "$bm" ] || [ "$am" = true ];;
+    upstream) if [ -n "$bru" ] && [ -n "$bm" ]; then [ "$r" = "$bru" ]   # an upstream exists: git refuses (observed, 2.53) unless the push remote IS the upstream remote
+              else [ "$am" = true ]; fi;;
     simple) if [ -z "$bru" ] || [ -z "$bm" ]; then   # no usable upstream (observed: merge without remote counts as none): autoSetupRemote creates it
               [ "$am" = true ] && return 0; [ "$r" != "${bru:-origin}" ]; return   # else only a triangular push (like current) can write
             fi
@@ -438,7 +439,8 @@ _nv_check_all() { # every identity/closure check below, re-runnable: it is calle
   #   build cwd + the build checkout (`rm -rf $tdir` here, `cd $wt && cargo build`) -> cargo target root and vibeloop-build-*
   #   git   cwd + every `git -C` directory (PRD_DIR CRATE SYN)                       -> GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
   _nv_bc="$(_nv_rp "$PWD")"; _nv_bp="$(_nv_rp "$PRD_DIR")"; _nv_bk="$(_nv_rp "$CRATE")"; _nv_bs="$(_nv_rp "$SYN")"; _nv_bw="$(_nv_rp "$(_nv_build_wt "${_nv_built:-x}")")"
-  _nv_exp() { local b bs; case "$1" in cwd) bs=("$_nv_bc");; prd) bs=("$_nv_bc" "$_nv_bp");; wev) bs=("$_nv_bc" "$_nv_bs");; build) bs=("$_nv_bc" "$_nv_bw");; *) bs=("$_nv_bc" "$_nv_bp" "$_nv_bk" "$_nv_bs");; esac
+  _nv_exp() { local b bs; case "$1" in cwd) bs=("$_nv_bc");; prd) bs=("$_nv_bc");;   # EVD/PROXY_EVD/CL: only the script process writes them; PRD_DIR is a git PATHSPEC base there (index writes = git-dir closure), not a write base
+     wev) bs=("$_nv_bc" "$_nv_bs");; build) bs=("$_nv_bc" "$_nv_bw");; *) bs=("$_nv_bc" "$_nv_bp" "$_nv_bk" "$_nv_bs");; esac
     case "$2" in /*) printf '%s\0' "$2";; *) for b in "${bs[@]}"; do printf '%s\0' "$(_nv_rp "$b/$2")"; done;; esac; }
   # exact destinations (and the directories above them): symlinked components resolved on the longest existing prefix
   for _nv_p in cwd:"$PRD_DIR" cwd:"$PRD_DIR/vibeloop" cwd:"$PRD_DIR/evidence" cwd:"$PRD_DIR/evidence/mcp-host" cwd:"$CRATE" cwd:"$MLEDGER" prd:"$EVD" prd:"$EVD/LATEST" prd:"$PROXY_EVD" \
