@@ -28,8 +28,13 @@
 #  - GIT_ALTERNATE_OBJECT_DIRECTORIES is a read-only source: kept and not refused; GIT_OBJECT_DIRECTORY (written to) is refused
 #    when it resolves into a vault.
 #  - git ignores trace2 targets injected through GIT_CONFIG_COUNT (verified), so only file-based trace2 config is a route.
-#  - the guard clears GIT_DIR/GIT_WORK_TREE/... (repository redirection) for the whole run, intended so git -C is honest;
-#    GIT_CONFIG_*/GIT_TRACE*/trace2 are cleared or neutralised ONLY for the guard's own probes, real operations keep them.
+#  - the guard changes NO environment of the real operations (no unset/export). GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_INDEX_FILE,
+#    GIT_OBJECT_DIRECTORY and trace targets are resolved and refused only when they resolve into a vault; the guard's probes alone get
+#    a private env (env -u / VAR=) per command.
+#  - a submodule whose work tree is redirected into the vault (core.worktree) is refused by identity, but git 2.53 did not write through
+#    that redirect in the stubbed recursive pull, so that case is guard-side only.
+#  - read-only file symlinks into the vault under .git/info, .git/hooks, config and description are allowed (git only reads them);
+#    a file symlink anywhere else in the metadata (logs, refs, objects, FETCH_HEAD ...) and any directory symlink is refused.
 #  - the symlink closure covers the git dirs (+ submodule and push-destination git dirs) and the build/evidence/work dirs,
 #    not the whole work trees: a symlink to the vault elsewhere in a work tree is a reference, not a write route.
 #  - fetch/pull sources are never write targets, so a local fetch URL is not closed over.
@@ -172,6 +177,20 @@ c_nestedsub(){ local P="$H/Documents/PRDs"; mkrepo "$H/nrepo"; mkrepo "$H/srepo"
   git -C "$P" config fetch.recurseSubmodules yes; XP=("$H/Notes/nested-git/FETCH_HEAD"); }  # only the NESTED submodule's gitdir is in the vault; no symlink anywhere
 c_objdir()   { mkdir -p "$H/Notes/objs"; ENVARGS=(GIT_OBJECT_DIRECTORY="$H/Notes/objs" GIT_ALTERNATE_OBJECT_DIRECTORIES="$H/Documents/PRDs/.git/objects"); XC=("$H/Notes/objs"); }
 
+c_gwt()      { mk_origin; ENVARGS=(GIT_WORK_TREE="$H/Notes"); XP=("$H/Notes/newfile.txt"); }
+c_gdir()     { ENVARGS=(GIT_DIR="$H/Notes/.git"); XV=(commit); }
+c_gidx()     { ENVARGS=(GIT_INDEX_FILE="$H/Notes/idx"); XP=("$H/Notes/idx"); }
+c_gcommon()  { ENVARGS=(GIT_DIR="$H/Documents/PRDs/.git" GIT_COMMON_DIR="$H/Notes/.git"); XV=(commit); }
+c_subwt()    { GO=1; local P="$H/Documents/PRDs" W="$T/$CASE/w2"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub; mk_origin
+  echo more > "$H/subrepo/subnew.txt"; git -C "$H/subrepo" add subnew.txt; git -C "$H/subrepo" commit -q -m two
+  git clone -q "$BARE" "$W"; git -C "$W" -c protocol.file.allow=always submodule update -q --init 2>/dev/null; git -C "$W/sub" fetch -q origin; git -C "$W/sub" checkout -q origin/main 2>/dev/null || git -C "$W/sub" checkout -q FETCH_HEAD
+  git -C "$W" add sub; git -C "$W" "${GI[@]}" commit -q -m bump; git -C "$W" push -q origin main
+  git config -f "$P/.git/modules/sub/config" core.worktree "$H/Notes"; git -C "$P" config submodule.recurse true; XP=("$H/Notes/subnew.txt"); }  # safe external gitdir, work tree redirected into the vault
+c_subpush()  { local P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub
+  git init -q --bare "$H/safe.git"; git -C "$P" push -q "$H/safe.git" main; git -C "$P" checkout -q -b review; git -C "$P" remote add origin "$H/safe.git"; git -C "$P" config push.default current; git -C "$P" config push.recurseSubmodules on-demand
+  git -C "$P/sub" checkout -q -b review; git -C "$P/sub" remote set-url origin "$H/Notes"; git -C "$P/sub" config push.default current; git -C "$P/sub" config user.name t; git -C "$P/sub" config user.email t@t
+  echo n > "$P/sub/n.txt"; git -C "$P/sub" add n.txt; git -C "$P/sub" commit -q -m subc; git -C "$P" add sub; git -C "$P" commit -q -m bump; XR=(refs/heads/review); }
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -191,7 +210,7 @@ badcase() {
   for p in "${XP[@]}" "${XD[@]}"; do pre+=("$(fp "$p")"); done; for p in "${XC[@]}"; do cnt+=("$(find "$p" -type f 2>/dev/null | wc -l)"); done; before="$(snap "$VAULT")"
   if declare -F "m_$n" >/dev/null; then "m_$n"; else run "$MUT"; fi
   after="$(snap "$VAULT")"; i=0
-  if [ "$GO" = 99 ]; then ok "[ \"\$before\" = \"\$after\" ]" "$n: guard-only: git 2.53 does not apply an includeIf-gated trace2 target at startup, so the mutant writes nothing (the guard still refuses the effective-config target conservatively)"; return; fi
+  if [ "$GO" = 1 ]; then ok "[ \"\$before\" = \"\$after\" ]" "$n: guard-side only: git 2.53 does not write through this redirect in the stubbed run (the mutant leaves the vault unchanged), the guard still refuses the resolved identity"; return; fi
   ok "[ \"\$before\" != \"\$after\" ] || [ \$(vault_hits '$CALLS' '$VAULT') -gt 0 ] || grep -q '^mkdir|$VAULT/' '$MK'" "$n: MUTANT changed its own vault ($VAULT)"
   for p in "${XP[@]}"; do ok "[ \"\$(fp '$p')\" != '${pre[$i]}' ]" "$n: MUTANT wrote exactly ${p#$T/}"; i=$((i+1)); done
   for p in "${XD[@]}"; do ok "[ ! -e '$p' ]" "$n: MUTANT removed exactly ${p#$T/}"; i=$((i+1)); done
@@ -202,7 +221,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -219,11 +238,7 @@ setup_home trace-ok; ENVARGS=(GIT_TRACE="$H/Documents/trace.out"); run "$REAL"; 
 setup_home ctl; c_pushpath; git -C "$H/Documents/PRDs" push -q 2>/dev/null
 ok "git -C '$H/Notes' rev-parse -q --verify refs/heads/review >/dev/null" "push route: the plain implicit push of the stubbed config creates a vault ref"
 
-# ---- F04: GIT_* redirection cleared, safe targets proceed and write only to themselves ----
-setup_home f04gwt; mk_origin; ENVARGS=(GIT_WORK_TREE="$H/Notes"); b="$(snap "$H/Notes")"; run "$REAL"; rc=$?
-ok "[ $rc -eq 0 ] && [ -f '$H/Documents/PRDs/newfile.txt' ] && [ ! -e '$H/Notes/newfile.txt' ] && [ \"\$b\" = \"\$(snap '$H/Notes')\" ]" "F04 GIT_WORK_TREE=vault: pull lands in the PRD checkout, nothing in the vault"
-setup_home f04gwt-mut; mk_origin; ENVARGS=(GIT_WORK_TREE="$H/Notes"); run "$MUT"
-ok "[ -e '$H/Notes/newfile.txt' ]" "F04 MUTANT with GIT_WORK_TREE=vault checks the pull out into the vault"
+# ---- repository-selecting variables are NOT cleared for the real operations: a safe value is used as given, a vault value is refused ----
 setup_home f04gd; ENVARGS=(GIT_DIR="$H/Documents/PRDs/.git"); run "$REAL"; rc=$?
 ok "[ $rc -eq 0 ] && ! grep -q REFUSED '$T/err' && grep -q '^pull|$H/Documents/PRDs|' '$CALLS'" "F04 absolute safe GIT_DIR: no false refusal, PRD pull runs"
 
@@ -283,6 +298,25 @@ setup_home okincif; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json
 ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md'" "includeIf-gated trace2 target: git 2.53 does not apply it at trace2 start (verified), so a legitimate run proceeds and Notes is unchanged"
 setup_home okincif2; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/inc2.cfg"; printf '[include]\n\tpath = %s\n' "$H/inc2.cfg" > "$H/.gitconfig"; run "$MUT"
 ok "[ -s '$H/Notes/trace.json' ]" "unconditional include of the same target: the mutant does write the trace into the vault (known-bad is trace2inc)"
+
+setup_home okgwt; mkdir -p "$H/wtsafe"; mk_origin; GIT_WORK_TREE="$H/wtsafe" git -C "$H/Documents/PRDs" checkout -q -f main; ENVARGS=(GIT_WORK_TREE="$H/wtsafe"); run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ -f '$H/wtsafe/newfile.txt' ] && [ ! -e '$H/Notes/newfile.txt' ] && grep -q '^pull|' '$CALLS'" "safe GIT_WORK_TREE used as given (not cleared): the pull checks out into it, nothing reaches the vault"
+setup_home okidx; P="$H/Documents/PRDs"; GIT_INDEX_FILE="$H/altidx" git -C "$P" read-tree HEAD; d0="$(sha256sum < "$P/.git/index")"; ENVARGS=(GIT_INDEX_FILE="$H/altidx"); run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$(sha256sum < '$P/.git/index')\" = \"\$d0\" ] && grep -q '^commit|' '$CALLS' && GIT_INDEX_FILE='$H/altidx' git -C '$P' ls-files | grep -q 'vibeloop/measure-ledger.md'" "safe alternate GIT_INDEX_FILE preserved: staging goes to it and the default index is untouched"
+setup_home okgdir2; rm -rf -- "${H:?}/Notes"; ENVARGS=(GIT_DIR="$H/Documents/PRDs/.git"); run "$REAL"
+ok "! grep -q REFUSED '$T/err' && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md' && [ \"\$(git -C '$H/Documents/PRDs' rev-list --count HEAD)\" = 2 ]" "safe GIT_DIR (no vault on host) used as given: ledger commit advances HEAD"
+setup_home oksub; P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub; git init -q --bare "$H/safe.git"; git -C "$P" push -q "$H/safe.git" main
+git -C "$P" checkout -q -b review; git -C "$P" remote add origin "$H/safe.git"; git -C "$P" config push.default current; git -C "$P" config push.recurseSubmodules on-demand; git -C "$P" config submodule.recurse true
+git -C "$P/sub" checkout -q -b review; git -C "$P/sub" remote set-url origin "$H/safe.git"; git -C "$P/sub" config push.default current; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" "harmless submodule with recursive push to a safe destination: not refused"
+setup_home okinfo; P="$H/Documents/PRDs"; echo '*.tmp' > "$H/Notes/shared-ignore"; rm -f "$P/.git/info/exclude"; mkdir -p "$P/.git/info"; ln -s "$H/Notes/shared-ignore" "$P/.git/info/exclude"; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" ".git/info/exclude symlinked to a read-only file in the vault: not refused, vault untouched"
+setup_home bad_logs_file; P="$H/Documents/PRDs"; : > "$H/Notes/reflog-target"; rm -f "$P/.git/logs/refs/heads/main"; ln -s "$H/Notes/reflog-target" "$P/.git/logs/refs/heads/main"; run "$REAL"
+ok "[ $? -eq 78 ] && grep -q REFUSED '$T/err'" "a file symlink under .git/logs into the vault (appended by the commit) is still refused"
+setup_home oktr2eff; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/sys.cfg"; printf '[trace2]\n\teventTarget = %s\n' "$H/safe-trace.json" > "$H/glob.cfg"; ENVARGS=(GIT_CONFIG_SYSTEM="$H/sys.cfg" GIT_CONFIG_GLOBAL="$H/glob.cfg"); b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ -s '$H/safe-trace.json' ]" "system trace2 target in the vault overridden by a safe global target: not refused, only the safe trace is written"
+setup_home bad_tr2eff; printf '[trace2]\n\teventTarget = %s\n' "$H/safe-trace.json" > "$H/sys.cfg"; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/glob.cfg"; ENVARGS=(GIT_CONFIG_SYSTEM="$H/sys.cfg" GIT_CONFIG_GLOBAL="$H/glob.cfg"); run "$REAL"
+ok "[ $? -eq 78 ] && grep -q REFUSED '$T/err'" "the effective (global) trace2 target in the vault is refused even when the system one is safe"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]
