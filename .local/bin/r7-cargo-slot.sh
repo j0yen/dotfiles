@@ -28,8 +28,19 @@
 set -u
 usage() { echo "usage: r7-cargo-slot.sh [--cap-gb N] [--wait-s S] -- cargo <args> | --selftest | --check | --run-confined [--rw PATH]... -- <exe> [args...]  (--run-confined = userns-capable run, no bwrap)" >&2; }
 CONFINED=0; for a in "$@"; do [ "$a" = -- ] && break; [ "$a" = --run-confined ] && CONFINED=1; done   # the confined mode uses neither the bwrap lib nor the placement lib
-# usage errors are answered before any host library is sourced, so exit 2 holds on a host without the lib (the lib is host-installed, not in this repo)
-for a in "$@"; do [ "$a" = -- ] && break; [ "$a" = --rw ] && [ "$CONFINED" = 0 ] && { echo "r7-cargo-slot: --rw is only valid with --run-confined" >&2; usage; exit 2; }; done
+# usage errors in the script's OWN options are answered before any host library is sourced, so exit 2 holds on a host without the lib (the lib is host-installed, not in this repo).
+# Scans exactly the options the real parser below accepts, in order, and stops at `--` or the first token that is not one of them; the --__inner re-entry and everything forwarded to cargo / the exe are never read.
+if [ "${1:-}" != --__inner ]; then
+  _rw=0; _cf=0; _a=("$@")
+  while [ ${#_a[@]} -gt 0 ]; do case "${_a[0]}" in
+    --run-confined) _cf=1; _a=("${_a[@]:1}");;
+    --rw) [ ${#_a[@]} -ge 2 ] || break; _rw=1; _a=("${_a[@]:2}");;      # bare --rw: left to the real parser ("needs a PATH")
+    --cap-gb|--wait-s) [ ${#_a[@]} -ge 2 ] || break; _a=("${_a[@]:2}");;
+    --check|--selftest) _a=("${_a[@]:1}");;
+    *) break;; esac; done
+  [ "$_rw" = 0 ] || [ "$_cf" = 1 ] || { echo "r7-cargo-slot: --rw is only valid with --run-confined" >&2; usage; exit 2; }
+  unset _rw _cf _a
+fi
 LIB=/home/jsy/.local/lib/hand-sandbox.sh; [ "$CONFINED" = 1 ] || . "$LIB" || { echo "r7-cargo-slot: sandbox lib missing ($LIB); refusing" >&2; exit 77; }
 PLACE=$(dirname "$(readlink -f "$0")")/../lib/r7-cargo-place.sh; [ -r "$PLACE" ] || PLACE=/home/jsy/.local/lib/r7-cargo-place.sh   # A681 root-device guard (shared with the cargo shim)
 [ "$CONFINED" = 1 ] || . "$PLACE" || { echo "r7-cargo-slot: placement lib missing ($PLACE); refusing" >&2; exit 77; }

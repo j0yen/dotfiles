@@ -46,9 +46,21 @@ import sys
 import time
 
 HOME = os.path.expanduser("~")
-# the account's home; $HOME can be a scratch dir inside a unit. Test seam: DIRECTOR_LIVE_HOME_FOR_TEST, honoured ONLY when set and non-empty,
-# lets a hermetic runner (throwaway passwd-home-less HOME) name its fixture home as the live home; real units never set it, so the guard is unchanged.
-PW_HOME = os.path.realpath(os.environ.get("DIRECTOR_LIVE_HOME_FOR_TEST") or pwd.getpwuid(os.getuid()).pw_dir)
+# the account's home; $HOME can be a scratch dir inside a unit. Test seam: DIRECTOR_LIVE_HOME_FOR_TEST lets a hermetic runner (throwaway HOME, no passwd home
+# it can write) name its fixture home as the live home. It is honoured ONLY when the explicit marker DIRECTOR_TEST_MODE=1 (never set by a unit) is present AND the
+# value is this process's own $HOME; any other use refuses (fail closed, exit 78), so the seam can never move the live-home/isolation root away from the account home.
+def _live_home():
+    pw = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    seam = os.environ.get("DIRECTOR_LIVE_HOME_FOR_TEST")
+    if not seam:
+        return pw
+    if os.environ.get("DIRECTOR_TEST_MODE") != "1" or os.path.realpath(seam) != os.path.realpath(os.path.expanduser("~")):
+        print("director-event-consumer: isolation launch refused: DIRECTOR_LIVE_HOME_FOR_TEST needs DIRECTOR_TEST_MODE=1 and must equal $HOME", file=sys.stderr)
+        sys.exit(78)
+    return os.path.realpath(seam)
+
+
+PW_HOME = _live_home()
 STATE = os.environ.get("DIRECTOR_STATE") or os.path.join(HOME, ".local/state/director-consumer")
 EVENTS_LOG = os.environ.get("DIRECTOR_EVENTS_LOG") or os.path.join(HOME, ".cache/fleet-dash/hermes-events.log")
 HOLD_GATE = os.environ.get("HOLD_GATE") or os.path.join(HOME, ".local/bin/hold-gate.sh")

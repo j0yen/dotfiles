@@ -3,7 +3,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 C="$HERE/.local/bin/director-event-consumer.py"
-export DIRECTOR_LIVE_HOME_FOR_TEST="$HOME"   # test seam: the consumer treats the fixture HOME as the live home (the runner HOME is a throwaway, not the passwd home)
+export DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST="$HOME"   # test seam: the consumer treats the fixture HOME as the live home (the runner HOME is a throwaway, not the passwd home)
 mkdir -p "$HOME/.cache/director-scratch"; T="$(mktemp -d "$HOME/.cache/director-scratch/t.XXXXXX")"; trap 'rm -rf "$T"' EXIT
 fails=0
 ok(){ echo "PASS $1"; }
@@ -459,5 +459,18 @@ fresh 41; export DIRECTOR_LAUNCH_CMD="$T/launcher-live"; unset DIRECTOR_ACTIVE_C
 export PATH="$T/fakebin:$PATH"; echo active > "$STUB/sysstate"; run recover; touch "$STUB/sysfail"; run recover; run recover
 chk "U systemctl bus error: incident row carries the scrubbed probe stderr" 'incq "len(r)==1 and \"Failed to connect to bus\" in r[0][\"stderr\"] and \"systemctl\" in r[0][\"command\"]"'
 PATH="${PATH#$T/fakebin:}"
+
+# DIRECTOR_LIVE_HOME_FOR_TEST controls (R1): the seam must never move the live-home/isolation root in production-like env
+pwhome() { env -u DIRECTOR_TEST_MODE -u DIRECTOR_LIVE_HOME_FOR_TEST "$@" python3 -I -c 'import importlib.machinery as m,importlib.util as u,sys;l=m.SourceFileLoader("dec",sys.argv[1]);s=u.spec_from_loader("dec",l);x=u.module_from_spec(s);l.exec_module(x);print(x.PW_HOME)' "$C" 2>"$T/pw.err"; }
+real_pw="$(python3 -I -c 'import os,pwd;print(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))')"
+chk "V1 unset seam: PW_HOME is the passwd home" '[ "$(pwhome HOME="$HOME")" = "$real_pw" ]'
+out="$(pwhome HOME="$HOME" DIRECTOR_LIVE_HOME_FOR_TEST=/home/other)"; rc=$?
+chk "V2 known-bad: production-like env (no marker) with the seam at /home/other is refused (78), PW_HOME not moved" '[ "$rc" = 78 ] && [ -z "$out" ] && grep -q "isolation launch refused" "$T/pw.err"'
+out="$(pwhome HOME="$HOME" DIRECTOR_LIVE_HOME_FOR_TEST="$HOME")"; rc=$?
+chk "V3 known-bad: the seam equal to \$HOME but without DIRECTOR_TEST_MODE is refused" '[ "$rc" = 78 ] && [ -z "$out" ]'
+out="$(pwhome HOME="$HOME" DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST=/home/other)"; rc=$?
+chk "V4 known-bad: marker set but the seam names a non-HOME path is refused" '[ "$rc" = 78 ] && [ -z "$out" ]'
+out="$(pwhome HOME="$HOME" DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST="$HOME")"; rc=$?
+chk "V5 marker + seam == \$HOME is honoured (PW_HOME = realpath HOME)" '[ "$rc" = 0 ] && [ "$out" = "$(realpath "$HOME")" ]'
 
 [ "$fails" -eq 0 ] && echo "ALL PASS" || { echo "FAILURES: $fails"; exit 1; }

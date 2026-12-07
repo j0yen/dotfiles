@@ -1290,12 +1290,19 @@ F
   grep -qF 'The merge gate admits only the one attached log whose CMD equals the suite above, run at the PR head on a clean tree; never wm-verify-run a cat/echo/printf/tee of an existing log, a script you wrote that replays one, or a self-written pass line. Attach only logs at the PR head with DIRTY=0 and no expected FAIL lines; cite mutation logs by path + sha256 in the bundle.' "$D/prompt.md" \
     && ! grep -q 'checks\.sh' "$D/prompt.md" && [ "$(grep -c 'wm-verify-run' "$D/prompt.md")" -ge 2 ] && [ "$(grep -c '^   cd \$d/repo && ~/.local/bin/wm-verify-run ' "$D/prompt.md")" = 1 ]; chk "vtg1 (v9): the rendered prompt states the no-replay sentence verbatim, keeps ONE wm-verify-run {{SUITE_Q}} call, and has no hand-written checks.sh advice" $?
   # ---- unit timeout + kill guard (TKG) ----
-  ! grep -qE '(^|[[:space:];&|(])timeout[[:space:]]' "$D/launch.sh" && grep -q '^exec /' "$D/launch.sh" && grep -q '^timeout_s=2400$' "$D/meta"; chk "TKG timeout: default launch.sh has no timeout wrapper, meta timeout_s=2400 (informational)" $?
+  # a `timeout` wrapper is a COMMAND WORD (bare, absolute path, or after env) followed by its duration/flag; the state-dir path text (".../aide-verifier-timeout-kill.1/...") must not match
+  TKG_WRAP_RE='(^|[[:space:];&|(/])timeout[[:space:]]+(-|[0-9])'
+  tkgw() { printf '%s\n' "$1" | grep -qE "$TKG_WRAP_RE"; }
+  tkgw 'exec timeout 60 /usr/bin/claude -p x' && tkgw 'exec /usr/bin/timeout 60 /usr/bin/claude -p x' && tkgw 'exec timeout -k 10 60 /usr/bin/claude' && tkgw 'exec env FOO=1 timeout 60 /usr/bin/claude' && tkgw 'exec env /usr/bin/timeout -k 5 60 claude' \
+    && ! tkgw 'exec /usr/bin/claude -p x --add-dir /tmp/aide-verifier-timeout-kill.1/tmp/av/tkg5' && ! tkgw 'cd /tmp/x/timeout-kill/tmp && exec /usr/bin/claude'; chk "TKG wrapper-detector: bare, absolute-path, -k and env timeout wrappers are detected; a state dir named timeout-kill is not" $?
+  mkdir -p "$T/tkgm"; sed -E 's#^exec /#exec /usr/bin/timeout -k 10 60 /#' "$D/launch.sh" >"$T/tkgm/launch.sh"
+  ! cmp -s "$D/launch.sh" "$T/tkgm/launch.sh" && grep -qE "$TKG_WRAP_RE" "$T/tkgm/launch.sh" && ! grep -qE "$TKG_WRAP_RE" "$D/launch.sh"; chk "TKG wrapper-detector mutation: the real launch.sh with an inserted /usr/bin/timeout wrapper is detected, the unmutated one is not" $?
+  ! grep -qE "$TKG_WRAP_RE" "$D/launch.sh" && grep -q '^exec /' "$D/launch.sh" && grep -q '^timeout_s=2400$' "$D/meta"; chk "TKG timeout: default launch.sh has no timeout wrapper, meta timeout_s=2400 (informational)" $?
   grep -qF -- '--model claude-sonnet-5-5 --effort medium --output-format json' "$D/launch.sh" && grep -q '^effort=medium$' "$D/meta"; chk "TKG effort: sonnet launch.sh carries --effort medium and meta effort=medium" $?
   out="$(L tkgo "${A[@]}" --head "$H" --model opus)"; rc=$?
   grep -qF -- '--model claude-opus-5-5 --effort high --output-format json' "$T/av/tkgo/launch.sh" && grep -q '^effort=high$' "$T/av/tkgo/meta" && [ "$rc" = 0 ]; chk "TKG effort: opus launch.sh carries --effort high and meta effort=high" $?
   out="$(L tkg5 "${A[@]}" --head "$H" --timeout 5400)"; rc=$?
-  ! grep -qE '(^|[[:space:];&|(])timeout[[:space:]]' "$T/av/tkg5/launch.sh" && grep -q '^timeout_s=5400$' "$T/av/tkg5/meta" && [ "$rc" = 0 ]; chk "TKG timeout: --timeout 5400 reaches meta only, launch.sh has no timeout wrapper" $?
+  ! grep -qE "$TKG_WRAP_RE" "$T/av/tkg5/launch.sh" && grep -q '^timeout_s=5400$' "$T/av/tkg5/meta" && [ "$rc" = 0 ]; chk "TKG timeout: --timeout 5400 reaches meta only, launch.sh has no timeout wrapper" $?
   rm -f "$T/sdrun.log"; out="$(L tkg6 "${A[@]}" --head "$H" --timeout 99999)"; rc=$?
   [ "$rc" = 2 ] && [[ "$out" == *"60 to 7200"* ]] && [ ! -e "$T/sdrun.log" ] && [ ! -e "$T/av/tkg6" ]; chk "TKG timeout: --timeout 99999 -> exit 2, nothing started" $?
   out="$(L tkg7 "${A[@]}" --head "$H" --timeout 59)"; rc=$?; [ "$rc" = 2 ]; chk "TKG timeout: --timeout 59 -> exit 2" $?
