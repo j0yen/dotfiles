@@ -33,6 +33,7 @@
 #  - ANY configured remote.<r>.push refspec counts as able to write (its source may be created by the script's own commit; fail closed).
 #  - the complete check is re-run right after the script's own pull/fetch (RECHECK block), and again after the tag checkout
 #    (worktree add) and before the target removal / cargo build: the script shadows build_tag_worktree with the same steps plus that check.
+#  - r16: identity = dev:inode of the path and of EVERY existing ancestor vs the vault roots (any alias spelling); a followed metadata directory link whose target CONTAINS a vault is refused (ref/branch names pick the child). Local push selection follows git enter_repo: P/.git, P, P.git/.git, P.git, first VALID git dir (HEAD+objects+refs, gitfile, commondir).
 #  - remote.<r>.mirror=true makes a plain push write every ref even with push.default=nothing (git 2.53): counted as able to write.
 #  - url rewriting: verified on git 2.53 (real pushes in a scratch repo): pushInsteadOf on the original URL is final, else insteadOf on the
 #    original URL; a result is never rewritten again, so the guard models exactly one rewrite and a stage:-style chain cannot reach a vault.
@@ -261,6 +262,13 @@ c_cachey()   { GO=1; pushcfg; local P="$H/Documents/PRDs" B="$H/bare.git"; git i
 c_tagsym()   { PULLOK=1; local sha; ln -s "$H/Notes" "$H/wintermute/mcphost/out"; git -C "$H/wintermute/mcphost" add out; git -C "$H/wintermute/mcphost" commit -q -m out; sha="$(git -C "$H/wintermute/mcphost" rev-parse HEAD)"; git -C "$H/wintermute/mcphost" tag v0.1.0
   printf 'main=%s last_pass=%s deployed=oldsha drift=1\n' "$sha" "$sha" > "$H/doctor-ok"; ENVARGS=(BUILD_TARGET_ROOT="out"); XP=("$H/Notes/vibeloop-build-0.1.0/release/mcphost"); }   # the tracked symlink exists only in the checkout the script creates
 
+
+# --- round 16 ---
+c_notesalias(){ local P="$H/Documents/PRDs"; rm -rf -- "${H:?}/Notes"; mkrepo "$H/repos/notes"; ln -s "$H/repos/notes" "$H/Notes"; VAULT="$H/repos/notes"; git -C "$P" checkout -q -b notes/review; rm -rf -- "${P:?}/.git/logs/refs/heads"; ln -s "$H/repos" "$P/.git/logs/refs/heads"; XP=("$H/repos/notes/review"); }   # ~/Notes -> ~/repos/notes; the reflog dir links to ~/repos, an ordinary ANCESTOR of the vault
+c_ancdir()   { local P="$H/Documents/PRDs"; git -C "$P" checkout -q -b Notes/review; rm -rf -- "${P:?}/.git/logs/refs/heads"; ln -s "$H" "$P/.git/logs/refs/heads"; XP=("$H/Notes/review"); }   # logs/refs/heads -> HOME, branch name picks the vault child
+c_gitempty() { pushcfg; local P="$H/Documents/PRDs"; mkdir -p "$H/pdest/.git"; ln -s "$H/Notes" "$H/pdest.git"; git -C "$P" remote add origin "$H/pdest"; git -C "$P" config branch.review.remote origin; XR=(refs/heads/review); }   # real git skips the empty pdest/.git and pushes to pdest.git
+c_gitbadhead(){ pushcfg; local P="$H/Documents/PRDs"; mkdir -p "$H/pdest/.git/objects" "$H/pdest/.git/refs"; echo garbage > "$H/pdest/.git/HEAD"; ln -s "$H/Notes" "$H/pdest.git"; git -C "$P" remote add origin "$H/pdest"; git -C "$P" config branch.review.remote origin; XR=(refs/heads/review); }
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -292,7 +300,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg btrslash logsfile pdauto2 pdmirror cachex cachey tagsym nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg btrslash logsfile pdauto2 pdmirror notesalias ancdir gitempty gitbadhead cachex cachey tagsym nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -496,6 +504,18 @@ setup_home msg1; c_env; run "$REAL"; ok "grep -q 'initial check: no effect ran' 
 setup_home msg2; c_pullsym; run "$REAL"; ok "grep -q REFUSED '$T/err' && ! grep -q 'no effect ran' '$T/err' && grep -q 'PRD_DIR pull, CRATE pull and tag fetch ran' '$T/err'" "recheck refusal after the pull: names the effects that already ran and does not claim none ran"
 setup_home msg3; c_tagsym; run "$REAL"; ok "grep -q REFUSED '$T/err' && ! grep -q 'no effect ran' '$T/err' && grep -q 'after the tag checkout (worktree add) ran; target dir removal and cargo build have not' '$T/err'" "refusal after the tag checkout: says the worktree add ran and the target removal/cargo build did not"
 ok "[ ! -e '$H/Notes/vibeloop-build-0.1.0' ] && [ ! -e '$H/Notes/release' ]" "tag checkout refusal: nothing was removed or built through the symlink"
+
+# --- round 16 ---
+# success controls (real script and mutant): a sibling directory is not the vault; a valid P wins over an unused P.git link into the vault
+for run_as in REAL MUT; do setup_home "oksib-$run_as"; P="$H/Documents/PRDs"; rm -rf -- "${H:?}/Notes"; mkrepo "$H/repos/notes"; ln -s "$H/repos/notes" "$H/Notes"; mkdir -p "$H/safe-heads"; git -C "$P" checkout -q -b notes/review; rm -rf -- "${P:?}/.git/logs/refs/heads"; ln -s "$H/safe-heads" "$P/.git/logs/refs/heads"
+  b="$(snap "$H/repos/notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/repos/notes')\" ] && [ -f '$H/safe-heads/notes/review' ] && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" "~/Notes -> ~/repos/notes with the reflog dir linked to a SIBLING dir ($run_as): not refused, the reflog lands there, vault untouched"; done
+for run_as in REAL MUT; do setup_home "okvalidp-$run_as"; P="$H/Documents/PRDs"; pushcfg; mkrepo "$H/pdest"; ln -s "$H/Notes" "$H/pdest.git"; git -C "$P" remote add origin "$H/pdest"; git -C "$P" config branch.review.remote origin
+  b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/pdest' rev-parse -q --verify refs/heads/review >/dev/null" "valid repository P with an unused P.git link into the vault ($run_as): not refused, the push lands in P, vault untouched"; done
+for run_as in REAL MUT; do setup_home "okgitfile-$run_as"; P="$H/Documents/PRDs"; pushcfg; mkrepo "$H/real"; mkdir -p "$H/pdest"; git init -q --bare "$H/pdest/g"; printf 'gitdir: %s\n' "$H/pdest/g" > "$H/pdest/.git"; ln -s "$H/Notes" "$H/pdest.git"; git -C "$P" remote add origin "$H/pdest"; git -C "$P" config branch.review.remote origin
+  b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/pdest/g' rev-parse -q --verify refs/heads/review >/dev/null" "P/.git as a valid gitfile with an unused P.git link into the vault ($run_as): not refused, the push lands in the gitfile target, vault untouched"; done
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]

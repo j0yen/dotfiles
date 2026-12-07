@@ -208,14 +208,28 @@ _nv_meta() { # $1=path [$2=v: neutral probes] -> _nv_a (nearest existing dir), _
   _nv_cd="$($gx -C "$_nv_a" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && _nv_cd="$(_nv_rp "$_nv_cd")" || _nv_cd=
   _nv_tl="$($gx -C "$_nv_a" rev-parse --show-toplevel 2>/dev/null)" && _nv_tl="$(_nv_rp "$_nv_tl")" || _nv_tl=
 }
-_nv_roots=(); _nv_ids=()
+_nv_roots=(); _nv_ids=(); _nv_rootdirs=()
 for _nv_v in "$HOME/Notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}" "$HOME/repos/notes"; do
   [ -n "$_nv_v" ] && [ -d "$_nv_v" ] || continue
-  _nv_roots+=("$(_nv_rp "$_nv_v")"); _nv_meta "$_nv_v" v
+  _nv_roots+=("$(_nv_rp "$_nv_v")"); _nv_rootdirs+=("$(_nv_rp "$_nv_v")"); _nv_ids+=("$(_nv_id "$_nv_v")"); _nv_meta "$_nv_v" v
   for _nv_x in "$_nv_gd" "$_nv_cd"; do [ -n "$_nv_x" ] && { _nv_roots+=("$_nv_x"); _nv_ids+=("$(_nv_id "$_nv_x")"); }; done
 done
 _nv_hit() { local r; for r in "${_nv_roots[@]}"; do _nv_in "$1" "$r" && return 0; done; return 1; }
-_nv_hitid() { local i; [ -n "$1" ] || return 1; for i in "${_nv_ids[@]}"; do [ "$(_nv_id "$1")" = "$i" ] && return 0; done; return 1; }
+_nv_hitid() { # the path, or ANY existing ancestor of its physical location, has the dev:inode of a vault root / vault git dir (aliases of every spelling)
+  local p i id; [ -n "$1" ] || return 1; p="$(_nv_rp "$1")"
+  while :; do
+    if [ -e "$p" ]; then id="$(_nv_id "$p")"; for i in "${_nv_ids[@]}"; do [ "$id" = "$i" ] && return 0; done; fi
+    [ "$p" = / ] || [ "$p" = . ] && break; p="$(dirname "$p")"
+  done; return 1
+}
+_nv_vaultbelow() { # $1=dir: is a vault root BELOW (or equal to) $1, by path or by the dev:inode of any ancestor of a vault root? Writing under such a dir with
+  # names the script does not choose (branch/ref names in logs/ refs/ objects/) can land inside the vault.
+  local d="$1" r p i id; id="$(_nv_id "$d")"
+  for r in "${_nv_rootdirs[@]}"; do
+    _nv_in "$r" "$d" && return 0
+    p="$r"; while :; do [ -n "$id" ] && [ "$(_nv_id "$p")" = "$id" ] && return 0; [ "$p" = / ] || [ "$p" = . ] && break; p="$(dirname "$p")"; done
+  done; return 1
+}
 _nv_nice=(); command -v ionice >/dev/null 2>&1 && _nv_nice+=(ionice -c3); command -v nice >/dev/null 2>&1 && _nv_nice+=(nice -n19)
 _nv_seen=(); _nv_walked=(); _nv_mseen=(); _nv_subseen=(); _nv_pr=0
 _nv_exempt() { # $1=symlink path $2=git-dir root (resolved): a read-only file reference git never writes, matched ONLY on the path relative to the
@@ -259,6 +273,7 @@ _nv_close() { # $1=label $2=dir [$3=meta]: symlink CLOSURE. Scan the dir for sym
       t="$(_nv_rp "$l")"; ll="$dl${l#"$r"}"   # ll = the LOGICAL path (as seen from the root before any directory link was followed)
       if [ "${3:-}" = meta ] && [ ! -d "$t" ] && _nv_exempt "$ll" "$rootr"; then continue; fi   # read-only file reference at an anchored LOGICAL metadata path
       _nv_hit "$t" && _nv_refuse "symlink $l below $1"; _nv_hitid "$l" && _nv_refuse "symlink $l below $1"
+      [ -d "$t" ] && [ "${3:-}" = meta ] && _nv_vaultbelow "$t" && _nv_refuse "symlink $l below $1 (a directory that contains the vault)"
       [ -d "$t" ] && { work+=("$t"); workl+=("$ll"); }
     done
   done
@@ -391,10 +406,21 @@ _nv_pushdest() { # $1=label $2=repo dir [$3=v] [$4=forced remote name]: the dest
       "~"*) k="${u#\~}"; k="${k%%/*}"; r="$(getent passwd "$k" 2>/dev/null | cut -d: -f6)"; [ -n "$r" ] && u="$r${u#\~"$k"}";;
     esac
     case "$u" in /*) ;; *) u="$top/$u";; esac
-    # git's local lookup (observed on git 2.53): P is used when it is a repository (bare, or with .git); only otherwise P.git; a missing
-    # P with no P.git repository is never created. Check exactly the repository git would select.
-    _nv_isrepo() { [ -d "$1" ] && { [ -e "$1/.git" ] || { [ -f "$1/HEAD" ] && [ -d "$1/objects" ] && [ -d "$1/refs" ]; }; }; }
-    if _nv_isrepo "$u"; then k="$u"; elif _nv_isrepo "$u.git"; then k="$u.git"; else continue; fi
+    # git's local lookup (enter_repo, strict=0): the candidates P/.git, P, P.git/.git, P.git are tried in that order and the FIRST that is a VALID git
+    # directory (is_git_directory: HEAD that is a ref or an object id, an objects/ dir and a refs/ dir) or a gitfile pointing to one is used; an empty or
+    # otherwise invalid P/.git is skipped, so P.git is then the destination. A missing P with no valid P.git is never created.
+    _nv_gvalid() { local h c o="$1"; [ -d "$1" ] || return 1
+      if [ -f "$1/commondir" ]; then c="$(head -n1 "$1/commondir" 2>/dev/null)"; case "$c" in /*) ;; *) c="$1/$c";; esac; o="$c"; fi   # linked worktree: objects/refs live in the common dir
+      [ -d "$o/objects" ] && [ -d "$o/refs" ] || return 1
+      if [ -L "$1/HEAD" ]; then h="$(readlink "$1/HEAD")"; case "$h" in refs/*) return 0;; esac; return 1; fi
+      [ -f "$1/HEAD" ] || return 1; h="$(head -c 200 "$1/HEAD" 2>/dev/null)"
+      case "$h" in "ref: refs/"*) return 0;; esac; [[ "$h" =~ ^[0-9a-f]{40}([0-9a-f]{24})?($|$'\n') ]]; }
+    _nv_gcand() { local g; [ -f "$1" ] && { g="$(head -c 4096 "$1" 2>/dev/null | head -n1)"; case "$g" in "gitdir: "*) g="${g#gitdir: }"; case "$g" in /*) ;; *) g="$(dirname "$1")/$g";; esac; _nv_gvalid "$g"; return;; esac; return 1; }; _nv_gvalid "$1"; }
+    k=
+    for _nv_x in "$u" "$u.git"; do
+      if _nv_gcand "$_nv_x/.git" || _nv_gvalid "$_nv_x"; then k="$_nv_x"; break; fi
+    done
+    [ -n "$k" ] || continue
     k="$(_nv_rp "$k")"; _nv_hit "$k" && _nv_refuse "$lbl"
     _nv_meta "$k" v; for _nv_x in "$_nv_gd" "$_nv_cd"; do [ -n "$_nv_x" ] && _nv_hit "$_nv_x" && _nv_refuse "$lbl"; done
     _nv_hitid "$_nv_gd" && _nv_refuse "$lbl"; _nv_hitid "$_nv_cd" && _nv_refuse "$lbl"
