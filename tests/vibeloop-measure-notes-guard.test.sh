@@ -107,7 +107,7 @@ anywrites() { grep -cE '^(pull|fetch|add|commit|push)\|' "$CALLS"; }
 
 REAL="$here/.local/bin/vibeloop-measure.sh"
 M="$T/mutant"; mkdir -p "$M/bin" "$M/lib"; cp "$REAL" "$M/bin/"; cp "$here"/.local/lib/*.sh "$M/lib/"
-sed -i '/^# >>> A1296 NOTES GUARD/,/^# <<< A1296 NOTES GUARD/{/^mkdir -p "\$WORK_EVD"$/!d}; /^# >>> A1296 NOTES RECHECK/,/^# <<< A1296 NOTES RECHECK/d' "$M/bin/vibeloop-measure.sh"
+sed -i '/^# >>> A1296 NOTES GUARD/,/^# <<< A1296 NOTES GUARD/{/^mkdir -p "\$WORK_EVD"$/!d}; /^# >>> A1296 NOTES RECHECK/,/^# <<< A1296 NOTES RECHECK/d; s/_nv_rc=\$?; \[ "\$_nv_rc" -eq 78 \] \&\& exit 78; //' "$M/bin/vibeloop-measure.sh"
 MUT="$M/bin/vibeloop-measure.sh"
 ok "grep -q 'A1296 NOTES GUARD' '$REAL' && ! grep -q 'NOTES GUARD\|_nv_' '$MUT' && grep -q '^mkdir -p \"\$WORK_EVD\"' '$MUT' && bash -n '$MUT'" "mutant built: guard stripped, WORK_EVD mkdir kept, parses"
 # the oracle itself: read-only listings and unrelated writes never count; vault writes do
@@ -250,6 +250,16 @@ c_btrslash() { PULLOK=1; local sha; sha="$(git -C "$H/wintermute/mcphost" rev-pa
 c_logsfile() { local P="$H/Documents/PRDs"; mkdir -p "$H/extlogs2"; mv "$P/.git/logs" "$H/extlogs2/l"; mv "$H/extlogs2/l/refs/heads/main" "$H/Notes/mainlog"; ln -s "$H/Notes/mainlog" "$H/extlogs2/l/refs/heads/main"; ln -s "$H/extlogs2/l" "$P/.git/logs"; XP=("$H/Notes/mainlog"); }   # logs -> safe dir whose reflog FILE links into the vault
 c_pdauto2()  { pdbase; git -C "$H/Documents/PRDs" config push.autoSetupRemote true; git -C "$H/Documents/PRDs" config branch.review.merge refs/heads/other; XR=(refs/heads/review); }   # merge without remote = no upstream, autoSetup applies
 
+
+# --- round 15 ---
+c_pdmirror() { pdbase; git -C "$H/Documents/PRDs" config push.default nothing; git -C "$H/Documents/PRDs" config remote.origin.mirror true; XR=(refs/heads/review); }   # a mirror remote pushes every ref whatever push.default says (real git 2.53)
+c_cachex()   { GO=1; pushcfg; local P="$H/Documents/PRDs" B="$H/bare.git"; git init -q --bare "$B"; git -C "$P" remote add origin "$B"; git -C "$P" config branch.review.remote origin
+  : > "$H/Notes/shared-x"; mkdir -p "$H/xd"; ln -s "$H/Notes/shared-x" "$H/xd/exclude"; rm -rf -- "${B:?}/info" "${B:?}/logs"; mkdir -p "$H/zx"; ln -s "$H/xd" "$H/zx/heads"; ln -s "$H/xd" "$B/info"; ln -s "$H/zx" "$B/logs"; }   # one physical dir reached by an exempt route (info/exclude, scanned at depth 1) AND a writable one (logs/heads/exclude, found at depth 2, so the exempt scan always comes first)
+c_cachey()   { GO=1; pushcfg; local P="$H/Documents/PRDs" B="$H/bare.git"; git init -q --bare "$B"; git -C "$P" remote add origin "$B"; git -C "$P" config branch.review.remote origin
+  : > "$H/Notes/shared-y"; mkdir -p "$H/yd"; ln -s "$H/Notes/shared-y" "$H/yd/pre-push"; rm -rf -- "${B:?}/hooks" "${B:?}/logs"; mkdir -p "$H/zy"; ln -s "$H/yd" "$H/zy/heads"; ln -s "$H/yd" "$B/hooks"; ln -s "$H/zy" "$B/logs"; }
+c_tagsym()   { PULLOK=1; local sha; ln -s "$H/Notes" "$H/wintermute/mcphost/out"; git -C "$H/wintermute/mcphost" add out; git -C "$H/wintermute/mcphost" commit -q -m out; sha="$(git -C "$H/wintermute/mcphost" rev-parse HEAD)"; git -C "$H/wintermute/mcphost" tag v0.1.0
+  printf 'main=%s last_pass=%s deployed=oldsha drift=1\n' "$sha" "$sha" > "$H/doctor-ok"; ENVARGS=(BUILD_TARGET_ROOT="out"); XP=("$H/Notes/vibeloop-build-0.1.0/release/mcphost"); }   # the tracked symlink exists only in the checkout the script creates
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -265,7 +275,7 @@ badcase() {
   ok "[ \"\$before\" = \"\$after\" ]" "$n: vault entries/contents/git metadata/refs/reflog unchanged"
   if [ "$PULLOK" = 1 ]; then ok "[ \$(vault_hits '$CALLS' '$VAULT') -eq 0 ] && [ \$(grep -cE '^(add|commit|push)\\|' '$CALLS') -eq 0 ]" "$n: refused right after the script's own pull, before any add/commit/push or ledger write"
   else ok "[ \$(vault_hits '$CALLS' '$VAULT') -eq 0 ] && [ \$(anywrites) -eq 0 ]" "$n: no git write call at all before the refusal"; fi
-  ok "[ -z \"\$(find '$H/brain/' -name '*.log' 2>/dev/null)\" ] || [ '$n' = logsym ]" "$n: no log line written before the decision"
+  ok "[ -z \"\$(find '$H/brain/' -name '*.log' 2>/dev/null)\" ] || [ '$n' = logsym ] || [ '$n' = tagsym ]" "$n: no log line written before the decision"
   setup_home "$n-mut"; "c_$n"
   for p in "${XP[@]}" "${XD[@]}"; do pre+=("$(fp "$p")"); done; for p in "${XC[@]}"; do cnt+=("$(find "$p" -type f 2>/dev/null | wc -l)"); done; before="$(snap "$VAULT")"
   if declare -F "m_$n" >/dev/null; then "m_$n"; else run "$MUT"; fi
@@ -281,7 +291,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg btrslash logsfile pdauto2 nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg btrslash logsfile pdauto2 pdmirror cachex cachey tagsym nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -473,6 +483,18 @@ ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep 
 setup_home bad_infoother; P="$H/Documents/PRDs"; : > "$H/Notes/notexcl"; mkdir -p "$H/extinfo"; rm -rf -- "${P:?}/.git/info"; ln -s "$H/Notes/notexcl" "$H/extinfo/refs-like"; ln -s "$H/extinfo" "$P/.git/info"; run "$REAL"
 ok "[ $? -eq 78 ] && grep -q REFUSED '$T/err'" ".git/info -> a safe dir containing a NON-exempt link (info/refs-like) into the vault: refused"
 pdsucc "autoSetupRemote with an existing mismatched upstream" "git -C $P config push.autoSetupRemote true" "git -C $P config branch.review.remote origin" "git -C $P config branch.review.merge refs/heads/other"
+
+# --- round 15 ---
+pdsucc "push.default=nothing with mirror=false" "git -C $P config push.default nothing" "git -C $P config remote.origin.mirror false"
+# success control for the checkout re-check: a tag whose tree has a tracked symlink to a SAFE dir is not refused and builds
+for run_as in REAL MUT; do setup_home "oktag-$run_as"; sha0=; mkdir -p "$H/safe-out"; ln -s "$H/safe-out" "$H/wintermute/mcphost/out"; git -C "$H/wintermute/mcphost" add out; git -C "$H/wintermute/mcphost" commit -q -m out; sha="$(git -C "$H/wintermute/mcphost" rev-parse HEAD)"; git -C "$H/wintermute/mcphost" tag v0.1.0
+  printf 'main=%s last_pass=%s deployed=oldsha drift=1\n' "$sha" "$sha" > "$H/doctor-ok"; ENVARGS=(BUILD_TARGET_ROOT="out"); b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ -x '$H/safe-out/vibeloop-build-0.1.0/release/mcphost' ]" "tag with a tracked symlink out -> a SAFE dir ($run_as): not refused, the build lands in the safe dir"; done
+# refusal messages say truthfully which effects ran
+setup_home msg1; c_env; run "$REAL"; ok "grep -q 'initial check: no effect ran' '$T/err'" "initial refusal: reports that no effect ran"
+setup_home msg2; c_pullsym; run "$REAL"; ok "grep -q REFUSED '$T/err' && ! grep -q 'no effect ran' '$T/err' && grep -q 'PRD_DIR pull, CRATE pull and tag fetch ran' '$T/err'" "recheck refusal after the pull: names the effects that already ran and does not claim none ran"
+setup_home msg3; c_tagsym; run "$REAL"; ok "grep -q REFUSED '$T/err' && ! grep -q 'no effect ran' '$T/err' && grep -q 'after the tag checkout (worktree add) ran; target dir removal and cargo build have not' '$T/err'" "refusal after the tag checkout: says the worktree add ran and the target removal/cargo build did not"
+ok "[ ! -e '$H/Notes/vibeloop-build-0.1.0' ] && [ ! -e '$H/Notes/release' ]" "tag checkout refusal: nothing was removed or built through the symlink"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]
