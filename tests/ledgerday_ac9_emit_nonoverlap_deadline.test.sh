@@ -92,6 +92,19 @@ assert_eq "$rc" "74" "(2c) an emit whose stdout has no reader exits 74"
 assert_contains "$(cat "$work/err2c")" "stdout closed" "(2c) the line names the closed stdout"
 assert_eq "$(wc -l <"$work/err2c" | tr -d ' ')" "1" "(2c) one stderr line"
 
+# --- (2d) same, with SIGPIPE inherited as IGNORED (a launcher such as a node-spawned runner): cat survives EPIPE; still exactly one stderr line, exit 74
+mkfifo "$work/out2d"
+exec {r2d}<>"$work/out2d"
+exec {w2d}>"$work/out2d"
+exec {r2d}<&-
+python3 -c 'import os,signal,sys; signal.signal(signal.SIGPIPE, signal.SIG_IGN); os.execvp(sys.argv[1], sys.argv[1:])' \
+  bash -c 'grep -q "^SigIgn:.*" /proc/self/status && [ $(( 0x$(sed -n "s/^SigIgn:[[:space:]]*//p" /proc/self/status) >> 12 & 1 )) = 1 ] || { echo "SIGPIPE not ignored" >&2; exit 99; }
+           exec "$1" --emit-local-records --since 2026-09-11T00:00:00Z' _ "$TL" 1>&"$w2d" 2>"$work/err2d"; rc=$?
+exec {w2d}>&-
+assert_eq "$rc" "74" "(2d) SIGPIPE ignored: an emit whose stdout has no reader exits 74"
+assert_contains "$(cat "$work/err2d")" "stdout closed" "(2d) SIGPIPE ignored: the line names the closed stdout"
+assert_eq "$(wc -l <"$work/err2d" | tr -d ' ')" "1" "(2d) SIGPIPE ignored: one stderr line"
+
 # --- (3) orchestrator: redbaron's emit never finishes inside SSH_TIMEOUT -> missing=redbaron; carbon + ryzen7 counted
 mkdir -p "$work/hosts/redbaron" "$work/hosts/ryzen7" "$work/bin"
 cp "$FIXTURES/hosts/redbaron/remote.jsonl" "$work/hosts/redbaron/remote.jsonl"
