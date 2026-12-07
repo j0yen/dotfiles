@@ -22,6 +22,11 @@
 #    only the push destination of PRD_DIR is. The script always pushes PRD_DIR, so no skip condition exists.
 #  - symlink scan is bounded to 60s per tree and refuses an unverified tree on timeout (fail closed).
 #  - trace2 config targets cannot be neutralised with -c; probes use env GIT_TRACE2*=0, real runs keep their env.
+#  - trace2 targets: git reads them at startup from system+global config only (unconditional includes followed, includeIf
+#    NOT applied: no repository exists yet; repo-local config is not read) - verified on git 2.53; the guard mirrors exactly that
+#    view, so an includeIf-gated target is not a route here and is not refused (a future git that evaluates it would need a re-check).
+#  - GIT_ALTERNATE_OBJECT_DIRECTORIES is a read-only source: kept and not refused; GIT_OBJECT_DIRECTORY (written to) is refused
+#    when it resolves into a vault.
 #  - git ignores trace2 targets injected through GIT_CONFIG_COUNT (verified), so only file-based trace2 config is a route.
 #  - the guard clears GIT_DIR/GIT_WORK_TREE/... (repository redirection) for the whole run, intended so git -C is honest;
 #    GIT_CONFIG_*/GIT_TRACE*/trace2 are cleared or neutralised ONLY for the guard's own probes, real operations keep them.
@@ -155,10 +160,17 @@ c_trace2inc(){ printf '[trace2]\n\tperfTarget = %s\n' "$H/Notes/perf.txt" > "$H/
 c_logsclose(){ local P="$H/Documents/PRDs"; mkdir -p "$H/Notes/lg" "$H/extlogs"; mv "$P/.git/logs" "$H/extlogs/l"; mv "$H/extlogs/l/refs/heads"/* "$H/Notes/lg/"; rm -rf -- "${H:?}/extlogs/l/refs/heads"
   ln -s "$H/Notes/lg" "$H/extlogs/l/refs/heads"; ln -s "$H/extlogs/l" "$P/.git/logs"; XP=("$H/Notes/lg/main"); }  # a directory symlink leaves the checked tree, a deeper one comes back
 c_pushobj()  { pushcfg; git init -q --bare "$H/bare.git"; git -C "$H/Documents/PRDs" remote add bare "$H/bare.git"; mkdir -p "$H/Notes/bo"; mv "$H/bare.git/objects" "$H/Notes/bo/o"; ln -s "$H/Notes/bo/o" "$H/bare.git/objects"; XC=("$H/Notes/bo"); }
-c_trace2incif(){ GO=1; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/inc2.cfg"; printf '[includeIf "gitdir:%s/Documents/PRDs/"]\n\tpath = %s\n' "$H" "$H/inc2.cfg" > "$H/.gitconfig"; XP=("$H/Notes/trace.json"); }
 c_relwev()   { probe_ok; touch "$H/.config/vibeloop/harness-verified"; ENVARGS=(VIBELOOP_WORK_EVD="../../Notes/relwev"); XC=("$H/Notes/relwev"); }  # safe from the script cwd, the vault from `cd $SYN`
 c_subgit()   { local P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub; mk_origin
   mv "$P/.git/modules/sub" "$H/Notes/subgit"; printf 'gitdir: %s\n' "$H/Notes/subgit" > "$P/sub/.git"; git config -f "$H/Notes/subgit/config" core.worktree "$P/sub"; git -C "$P" config fetch.recurseSubmodules yes; XP=("$H/Notes/subgit/FETCH_HEAD"); }
+
+c_btrrel()   { local sha; sha="$(git -C "$H/wintermute/mcphost" rev-parse HEAD)"; git -C "$H/wintermute/mcphost" tag v0.1.0; printf 'main=%s last_pass=%s deployed=oldsha drift=1\n' "$sha" "$sha" > "$H/doctor-ok"
+  mkdir -p "$H/.cache/cargo-targets" "$H/Notes/build"; ln -s "$H/Notes/build" "$H/.cache/cargo-targets/vibeloop-build-0.1.0"; ENVARGS=(BUILD_TARGET_ROOT="../../cargo-targets"); XP=("$H/Notes/build/release/mcphost"); }  # safe from the script cwd, resolves to $HOME/.cache/cargo-targets from the build checkout
+c_nestedsub(){ local P="$H/Documents/PRDs"; mkrepo "$H/nrepo"; mkrepo "$H/srepo"; git -C "$H/srepo" -c protocol.file.allow=always submodule add -q "$H/nrepo" nested 2>/dev/null; git -C "$H/srepo" commit -q -m n
+  git -C "$P" -c protocol.file.allow=always submodule add -q "$H/srepo" sub 2>/dev/null; git -C "$P" -c protocol.file.allow=always submodule update -q --init --recursive 2>/dev/null; git -C "$P" commit -q -m sub; mk_origin
+  mv "$P/.git/modules/sub/modules/nested" "$H/Notes/nested-git"; printf 'gitdir: %s\n' "$H/Notes/nested-git" > "$P/sub/nested/.git"; git config -f "$H/Notes/nested-git/config" core.worktree "$P/sub/nested"
+  git -C "$P" config fetch.recurseSubmodules yes; XP=("$H/Notes/nested-git/FETCH_HEAD"); }  # only the NESTED submodule's gitdir is in the vault; no symlink anywhere
+c_objdir()   { mkdir -p "$H/Notes/objs"; ENVARGS=(GIT_OBJECT_DIRECTORY="$H/Notes/objs" GIT_ALTERNATE_OBJECT_DIRECTORIES="$H/Documents/PRDs/.git/objects"); XC=("$H/Notes/objs"); }
 
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
@@ -179,7 +191,7 @@ badcase() {
   for p in "${XP[@]}" "${XD[@]}"; do pre+=("$(fp "$p")"); done; for p in "${XC[@]}"; do cnt+=("$(find "$p" -type f 2>/dev/null | wc -l)"); done; before="$(snap "$VAULT")"
   if declare -F "m_$n" >/dev/null; then "m_$n"; else run "$MUT"; fi
   after="$(snap "$VAULT")"; i=0
-  if [ "$GO" = 1 ]; then ok "[ \"\$before\" = \"\$after\" ]" "$n: guard-only: git 2.53 does not apply an includeIf-gated trace2 target at startup, so the mutant writes nothing (the guard still refuses the effective-config target conservatively)"; return; fi
+  if [ "$GO" = 99 ]; then ok "[ \"\$before\" = \"\$after\" ]" "$n: guard-only: git 2.53 does not apply an includeIf-gated trace2 target at startup, so the mutant writes nothing (the guard still refuses the effective-config target conservatively)"; return; fi
   ok "[ \"\$before\" != \"\$after\" ] || [ \$(vault_hits '$CALLS' '$VAULT') -gt 0 ] || grep -q '^mkdir|$VAULT/' '$MK'" "$n: MUTANT changed its own vault ($VAULT)"
   for p in "${XP[@]}"; do ok "[ \"\$(fp '$p')\" != '${pre[$i]}' ]" "$n: MUTANT wrote exactly ${p#$T/}"; i=$((i+1)); done
   for p in "${XD[@]}"; do ok "[ ! -e '$p' ]" "$n: MUTANT removed exactly ${p#$T/}"; i=$((i+1)); done
@@ -190,7 +202,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj trace2incif relwev subgit btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -255,6 +267,22 @@ ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep 
 setup_home failclosed; mkdir -p "$H/Documents/PRDs/evidence/locked"; chmod 000 "$H/Documents/PRDs/evidence/locked"; run "$REAL"; rc=$?; chmod 755 "$H/Documents/PRDs/evidence/locked"
 ok "[ $rc -eq 78 ] && grep -q 'scan failed' '$T/err' && [ \$(anywrites) -eq 0 ]" "incomplete symlink scan (unreadable directory in a write tree) fails closed before any effect"
 setup_home okrel; ENVARGS=(VIBELOOP_WORK_EVD="rel-evd"); run "$REAL"; ok "! grep -q REFUSED '$T/err' && [ -d '$H/work/rel-evd' ]" "relative WORK_EVD that is safe from every command directory: not refused"
+
+setup_home oknested; P="$H/Documents/PRDs"; mkrepo "$H/nrepo"; mkrepo "$H/srepo"; git -C "$H/srepo" -c protocol.file.allow=always submodule add -q "$H/nrepo" nested 2>/dev/null; git -C "$H/srepo" commit -q -m n
+git -C "$P" -c protocol.file.allow=always submodule add -q "$H/srepo" sub 2>/dev/null; git -C "$P" -c protocol.file.allow=always submodule update -q --init --recursive 2>/dev/null; git -C "$P" commit -q -m sub; mk_origin; git -C "$P" config fetch.recurseSubmodules yes; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ -e '$P/.git/modules/sub/modules/nested/FETCH_HEAD' ] && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" "nested submodules with safe gitdirs: not refused, the recursive fetch reaches the nested gitdir, ledger commit made"
+setup_home okbrel; sha="$(git -C "$H/wintermute/mcphost" rev-parse HEAD)"; git -C "$H/wintermute/mcphost" tag v0.1.0; printf 'main=%s last_pass=%s deployed=oldsha drift=1\n' "$sha" "$sha" > "$H/doctor-ok"
+mkdir -p "$H/.cache/cargo-targets" "$H/safeb"; ln -s "$H/safeb" "$H/.cache/cargo-targets/vibeloop-build-0.1.0"; ENVARGS=(BUILD_TARGET_ROOT="../../cargo-targets"); run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ -x '$H/safeb/release/mcphost' ]" "relative BUILD_TARGET_ROOT whose build descendant links to a safe dir: not refused, cargo builds there"
+setup_home okobj; P="$H/Documents/PRDs"; mkdir -p "$H/extobj"; cp -r "$P/.git/objects/." "$H/extobj/"; rm -rf -- "${P:?}/.git/objects"; mkdir -p "$P/.git/objects/info" "$P/.git/objects/pack"
+ENVARGS=(GIT_ALTERNATE_OBJECT_DIRECTORIES="$H/extobj"); run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$(GIT_ALTERNATE_OBJECT_DIRECTORIES='$H/extobj' git -C '$P' rev-list --count HEAD)\" = 2 ]" "safe external alternate object store (empty local objects): kept, the ledger commit advances HEAD"
+setup_home okobj2; P="$H/Documents/PRDs"; mkdir -p "$H/extobj"; rm -rf -- "${H:?}/Notes"; ENVARGS=(GIT_OBJECT_DIRECTORY="$H/extobj" GIT_ALTERNATE_OBJECT_DIRECTORIES="$P/.git/objects"); run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$(GIT_OBJECT_DIRECTORY='$H/extobj' GIT_ALTERNATE_OBJECT_DIRECTORIES='$P/.git/objects' git -C '$P' rev-list --count HEAD)\" = 2 ] && [ -n \"\$(find '$H/extobj' -type f)\" ]" "safe GIT_OBJECT_DIRECTORY without any vault on the host: kept, new objects land there and the commit succeeds"
+setup_home okincif; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/inc2.cfg"; printf '[includeIf "gitdir:%s/Documents/PRDs/"]\n\tpath = %s\n' "$H" "$H/inc2.cfg" > "$H/.gitconfig"; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md'" "includeIf-gated trace2 target: git 2.53 does not apply it at trace2 start (verified), so a legitimate run proceeds and Notes is unchanged"
+setup_home okincif2; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/inc2.cfg"; printf '[include]\n\tpath = %s\n' "$H/inc2.cfg" > "$H/.gitconfig"; run "$MUT"
+ok "[ -s '$H/Notes/trace.json' ]" "unconditional include of the same target: the mutant does write the trace into the vault (known-bad is trace2inc)"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]

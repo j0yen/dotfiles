@@ -185,12 +185,14 @@ ROLLED_BACK_STATE="$(rolled_back_state_path)"
 # metadata, the destination of the push this script performs, a trace target or any derived
 # write root (including every pre-existing symlink below one) is the Notes vault by any route.
 # Accepted limits: see tests/vibeloop-measure-notes-guard.test.sh header.
-# Repository redirection (GIT_DIR, GIT_WORK_TREE, ...) is cleared for the whole run. GIT_CONFIG_COUNT/
+# Repository redirection (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_INDEX_FILE, GIT_NAMESPACE) is cleared for the whole run;
+# GIT_OBJECT_DIRECTORY and GIT_ALTERNATE_OBJECT_DIRECTORIES are kept (a safe external store must keep working) and only refused
+# when GIT_OBJECT_DIRECTORY, the one object-store variable git WRITES to, resolves into a vault (alternates are read-only sources). GIT_CONFIG_COUNT/
 # KEY/VALUE, GIT_TRACE* and trace2 config are left alone for the real operations (non-vault runs keep
 # their environment); only the guard's own probes get a private environment: no GIT_CONFIG (git config
 # only), GIT_TRACE* unset and trace2 forced off by env (config-file trace2 targets cannot be overridden
 # with -c, only by env), no optional locks.
-unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_NAMESPACE   # repository selection only; the object-store variables are kept and checked below
 _nv_env=(-u GIT_CONFIG); for _nv_k in $(compgen -e | grep -E '^GIT_TRACE[A-Z0-9_]*$'); do _nv_env+=(-u "$_nv_k"); done
 _nv_env+=(GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0)
 _nv_g() { env "${_nv_env[@]}" git --no-optional-locks "$@"; }
@@ -213,7 +215,7 @@ done
 _nv_hit() { local r; for r in "${_nv_roots[@]}"; do _nv_in "$1" "$r" && return 0; done; return 1; }
 _nv_hitid() { local i; [ -n "$1" ] || return 1; for i in "${_nv_ids[@]}"; do [ "$(_nv_id "$1")" = "$i" ] && return 0; done; return 1; }
 _nv_nice=(); command -v ionice >/dev/null 2>&1 && _nv_nice+=(ionice -c3); command -v nice >/dev/null 2>&1 && _nv_nice+=(nice -n19)
-_nv_seen=(); _nv_walked=()
+_nv_seen=(); _nv_walked=(); _nv_subseen=()
 _nv_close() { # $1=label $2=dir: symlink CLOSURE. Scan the dir for symlinks (any depth); each must not resolve into a vault, and
   # each directory symlink is itself followed (visited set on dev:inode, 400-dir bound). Any scan error/timeout/bound refuses.
   local -a work=("$2") ls=(); local d r l t id n=0 w
@@ -232,14 +234,18 @@ _nv_close() { # $1=label $2=dir: symlink CLOSURE. Scan the dir for symlinks (any
     done
   done
 }
-_nv_gitclose() { # $1=label $2=work-tree-or-repo dir: git dir + common dir (all of it, symlink closure) and every populated submodule git dir
-  local sub top gd cd2 p
+_nv_gitclose() { # $1=label $2=work-tree-or-repo dir [$3=depth]: git dir + common dir (symlink closure) and, recursively (depth<=8,
+  # visited set), every populated submodule git dir the actual fetch/pull can recurse into
+  local sub top gd cd2 p depth="${3:-0}" id
   _nv_meta "$2"; top="$_nv_tl"; gd="$_nv_gd"; cd2="$_nv_cd"
   for p in "$gd" "$cd2"; do [ -n "$p" ] && { _nv_hit "$p" && _nv_refuse "$1 (git metadata)"; _nv_hitid "$p" && _nv_refuse "$1 (git metadata)"; _nv_close "$1 git dir" "$p"; }; done
   [ -n "$top" ] || return 0
-  while IFS= read -r -d '' sub; do   # gitlinks (mode 160000): the actual fetch/pull can recurse into these
+  [ "$depth" -ge 8 ] && _nv_refuse "$1 (submodule nesting deeper than 8; unverified)"
+  while IFS= read -r -d '' sub; do   # gitlinks (mode 160000)
     [[ "$sub" == 160000\ * ]] || continue; sub="${sub#*$'\t'}"; [ -e "$top/$sub/.git" ] || continue
-    _nv_meta "$top/$sub"; for p in "$_nv_gd" "$_nv_cd"; do [ -n "$p" ] && { _nv_hit "$p" && _nv_refuse "$1 submodule $sub (git dir)"; _nv_hitid "$p" && _nv_refuse "$1 submodule $sub (git dir)"; _nv_close "$1 submodule $sub git dir" "$p"; }; done
+    _nv_meta "$top/$sub"; id="$(_nv_id "$_nv_gd")"; case " ${_nv_subseen[*]-} " in *" $id "*) continue;; esac; _nv_subseen+=("$id")
+    for p in "$_nv_gd" "$_nv_cd"; do [ -n "$p" ] && { _nv_hit "$p" && _nv_refuse "$1 submodule $sub (git dir)"; _nv_hitid "$p" && _nv_refuse "$1 submodule $sub (git dir)"; }; done
+    _nv_gitclose "$1 submodule $sub" "$top/$sub" $((depth + 1))
   done < <(_nv_g -C "$top" ls-files -s -z 2>/dev/null)
 }
 _nv_repo() { # $1=label $2=path: git dir/common dir/work tree must not be, or lie in, a vault; closure over the git metadata
@@ -253,16 +259,16 @@ _nv_tv() { # $1=label $2=trace target value: a trace file the real operation wou
   v="${v#af_unix:}"; v="${v#stream:}"; v="${v#dgram:}"
   for c in "$v" "$PRD_DIR/$v" "$CRATE/$v"; do _nv_hit "$(_nv_rp "$c")" && _nv_refuse "$1 trace target"; done
 }
-_nv_trace() { # GIT_TRACE* env values, and the trace2 targets of the EFFECTIVE config in each repo context git runs in
-  local k rec key ov ctx
+_nv_trace() { # GIT_TRACE* env values, and the trace2 targets git reads at startup: system + global config (unconditional
+  # includes followed, includeIf conditions evaluated WITHOUT a repository, exactly as at trace2 start; verified on git 2.53)
+  local k rec key ov sc
   for k in $(compgen -e | grep -E '^GIT_TRACE[A-Z0-9_]*$'); do _nv_tv "$k" "${!k}"; done
-  for ctx in "$PRD_DIR" "$CRATE" "$SYN"; do   # includeIf conditions are evaluated for that repository
-    _nv_meta "$ctx"; [ -n "$_nv_gd" ] || continue
+  for sc in --system --global; do
     while IFS= read -r -d '' rec; do
       key="${rec%%$'\n'*}"; case "$key" in trace2.normaltarget) ov=GIT_TRACE2;; trace2.eventtarget) ov=GIT_TRACE2_EVENT;; *) ov=GIT_TRACE2_PERF;; esac
       [ -n "${!ov:-}" ] && continue   # a non-empty env var takes precedence over the config target (its own value was checked above)
       _nv_tv "trace2 config" "${rec#*$'\n'}"
-    done < <(_nv_g -C "$_nv_a" config -z --includes --get-regexp '^trace2\.(normal|event|perf)target$' 2>/dev/null)
+    done < <(_nv_g -C / config "$sc" --includes -z --get-regexp '^trace2\.(normal|event|perf)target$' 2>/dev/null)
   done
 }
 _nv_rewrite() { # $1=repo dir $2=raw url -> url after git's own rewriting for a push: pushInsteadOf (longest prefix), else insteadOf
@@ -311,7 +317,7 @@ if [ "${#_nv_roots[@]}" -gt 0 ]; then
   _nv_lock="${MCPHOST_DEPLOY_LOCK_PATH:-$HOME/.cache/mcphost-deploy/redeploy.lock}"; _nv_cfg="$HOME/.config/vibeloop"
   # relative values resolve against the directory each command runs in: check every such base (the script cwd, git -C targets, cd $SYN, cd $DEPLOY, the build checkout)
   _nv_bases=("$(_nv_rp "$PWD")" "$(_nv_rp "$PRD_DIR")" "$(_nv_rp "$CRATE")" "$(_nv_rp "$SYN")" "$(_nv_rp "$DEPLOY")" "$(_nv_rp "$HOME/.cache/vibeloop-build/mcphost-x")")
-  _nv_exp() { local b; case "$1" in /*) printf '%s\0' "$1";; *) for b in "${_nv_bases[@]}"; do printf '%s\0' "$b/$1"; done;; esac; }
+  _nv_exp() { local b; case "$1" in /*) printf '%s\0' "$1";; *) for b in "${_nv_bases[@]}"; do printf '%s\0' "$(_nv_rp "$b/$1")"; done;; esac; }
   # exact destinations (and the directories above them): symlinked components resolved on the longest existing prefix
   for _nv_p in "$PRD_DIR" "$PRD_DIR/vibeloop" "$PRD_DIR/evidence" "$PRD_DIR/evidence/mcp-host" "$CRATE" "$MLEDGER" "$EVD" "$EVD/LATEST" "$PROXY_EVD" \
       "$BASELINE" "$NOISE_FLOOR" "$CL" "$LOG" "$(dirname "$LOG")" "$WORK_EVD" "$WORK_EVD/measure" "$WORK_EVD/proxy" "$WORK_EVD/noise-floor" "$DEPLOY" "$SYN" \
@@ -321,10 +327,18 @@ if [ "${#_nv_roots[@]}" -gt 0 ]; then
     while IFS= read -r -d '' _nv_q; do _nv_hit "$(_nv_rp "$_nv_q")" && _nv_refuse "derived write path $_nv_p"; done < <(_nv_exp "$_nv_p")
   done
   _nv_repo PRD_DIR "$PRD_DIR"; _nv_repo CRATE "$CRATE"; _nv_pushdest; _nv_trace
+  if [ -n "${GIT_OBJECT_DIRECTORY:-}" ]; then   # git writes new objects here: it must not be, or lie in, a vault
+    while IFS= read -r -d '' _nv_q; do _nv_hit "$(_nv_rp "$_nv_q")" && _nv_refuse "GIT_OBJECT_DIRECTORY"; _nv_hitid "$_nv_q" && _nv_refuse "GIT_OBJECT_DIRECTORY"; [ -d "$_nv_q" ] && _nv_close "GIT_OBJECT_DIRECTORY" "$_nv_q"
+    done < <(_nv_exp "$GIT_OBJECT_DIRECTORY")
+  fi
   # symlink closure ONLY below trees the script writes through (not the whole work trees: reference links are fine)
-  for _nv_p in "$PRD_DIR/vibeloop" "$PRD_DIR/evidence" "$WORK_EVD" "$HOME/.cache/vibeloop/harness-probe" "$HOME/.cache/vibeloop-build" "$(cargo_target_root)"/vibeloop-build-*; do
+  for _nv_p in "$PRD_DIR/vibeloop" "$PRD_DIR/evidence" "$WORK_EVD" "$HOME/.cache/vibeloop/harness-probe" "$HOME/.cache/vibeloop-build"; do
     while IFS= read -r -d '' _nv_q; do [ -e "$_nv_q" ] || [ -L "$_nv_q" ] && _nv_close "write dir $_nv_p" "$_nv_q"; done < <(_nv_exp "$_nv_p")
   done
+  # derived build descendants (vibeloop-build-<tag>): the glob is expanded separately inside EACH base a relative cargo root resolves against
+  while IFS= read -r -d '' _nv_q; do
+    for _nv_e in "$_nv_q"/vibeloop-build-*; do [ -e "$_nv_e" ] || [ -L "$_nv_e" ] && _nv_close "build dir $_nv_e" "$_nv_e"; done
+  done < <(_nv_exp "$(cargo_target_root)")
 fi
 mkdir -p "$WORK_EVD"
 # <<< A1296 NOTES GUARD
