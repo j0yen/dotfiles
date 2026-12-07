@@ -28,6 +28,9 @@
 #  - recursive pushes (observed on git 2.53): a superproject pushing to a NAMED remote makes each submodule push to its remote of the same
 #    name (own pushRemote/pushDefault ignored, none = no push); with a raw URL the submodule uses its own default selection. GIT_TRACE and
 #    trace2 targets are files only when ABSOLUTE (a relative value is ignored by git). trace2 config precedence is by key existence per scope.
+#  - DESIGN DECISION: any destination-bearing config value (remote.*.url/pushurl/push, url.*.insteadOf/pushInsteadOf, branch.*.remote/pushRemote/merge,
+#    remote.pushDefault, push.default, submodule.*.url) containing a newline or CR is refused (fail closed): no value can be split into destinations.
+#  - an explicit remote.<r>.push refspec counts as able to write when its source resolves (or is empty/a glob); otherwise git fails before writing.
 #  - url rewriting: verified on git 2.53 (real pushes in a scratch repo): pushInsteadOf on the original URL is final, else insteadOf on the
 #    original URL; a result is never rewritten again, so the guard models exactly one rewrite and a stage:-style chain cannot reach a vault.
 #  - trace2 targets: git reads them at startup from system+global config only (unconditional includes followed, includeIf
@@ -224,6 +227,17 @@ c_subpushname(){ local P="$H/Documents/PRDs"; subsetup; git -C "$P" remote add o
 # superproject pushes to a RAW url: the submodule uses its own default selection (pushRemote -> the vault)
 c_subpushraw(){ local P="$H/Documents/PRDs"; subsetup; git -C "$P" config branch.review.pushRemote "$H/safe.git"; git -C "$P/sub" remote set-url origin "$H/safe2.git"; git -C "$P/sub" remote add other "$H/Notes"; git -C "$P/sub" config branch.review.pushRemote other; XR=(refs/heads/review); }
 
+pdbase()     { local P="$H/Documents/PRDs"; git -C "$P" checkout -q -b review; git -C "$P" remote add origin "$H/Notes"; }   # plain push; push.default left to the case
+c_pdsimple() { pdbase; git -C "$H/Documents/PRDs" config branch.review.remote origin; git -C "$H/Documents/PRDs" config branch.review.merge refs/heads/review; XR=(refs/heads/review); }   # simple + matching upstream
+c_pdauto()   { pdbase; git -C "$H/Documents/PRDs" config push.autoSetupRemote true; XR=(refs/heads/review); }
+c_pdnoref()  { pdbase; git -C "$H/Documents/PRDs" config push.default nothing; git -C "$H/Documents/PRDs" config remote.origin.push refs/heads/review:refs/heads/review; XR=(refs/heads/review); }   # explicit refspec wins over nothing
+c_pdtri()    { pdbase; git init -q --bare "$H/o2.git"; git -C "$H/Documents/PRDs" remote add o2 "$H/o2.git"; git -C "$H/Documents/PRDs" config branch.review.pushRemote origin; git -C "$H/Documents/PRDs" config branch.review.remote o2; git -C "$H/Documents/PRDs" config branch.review.merge refs/heads/other; XR=(refs/heads/review); }   # triangular simple = current
+c_pdups()    { pdbase; git -C "$H/Documents/PRDs" config push.default upstream; git -C "$H/Documents/PRDs" config branch.review.remote origin; git -C "$H/Documents/PRDs" config branch.review.merge refs/heads/review; XR=(refs/heads/review); }
+c_nlurl()    { GO=1; pushcfg; git -C "$H/Documents/PRDs" remote add origin "https://example.invalid/x.git"; git -C "$H/Documents/PRDs" config remote.origin.url "$H/safe.git"$'\n'"$H/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; }
+c_nlpushurl(){ GO=1; pushcfg; git -C "$H/Documents/PRDs" remote add origin "https://example.invalid/x.git"; git -C "$H/Documents/PRDs" config remote.origin.pushurl "$H/safe.git"$'\n'"$H/Notes"; git -C "$H/Documents/PRDs" config branch.review.remote origin; }
+c_nlpremote(){ GO=1; pushcfg; git -C "$H/Documents/PRDs" config branch.review.pushRemote "$H/safe.git"$'\n'"$H/Notes"; }
+c_nlinstead(){ GO=1; pushcfg; git -C "$H/Documents/PRDs" remote add origin "https://example.invalid/x.git"; git -C "$H/Documents/PRDs" config branch.review.remote origin; git -C "$H/Documents/PRDs" config "url.$H/safe.git.pushInsteadOf" "https://example.invalid/x.git"$'\n'"https://example.invalid/y.git"; }
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -254,7 +268,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -408,6 +422,24 @@ for run_as in REAL MUT; do   # relative GIT_TRACE is ignored by git (observed), 
 for run_as in REAL MUT; do   # explicit empty global value overrides (disables) a system target
   setup_home "okemp-$run_as"; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/sys.cfg"; printf '[trace2]\n\teventTarget =\n' > "$H/glob.cfg"; ENVARGS=(GIT_CONFIG_SYSTEM="$H/sys.cfg" GIT_CONFIG_GLOBAL="$H/glob.cfg"); b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
   ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ ! -e '$H/Notes/trace.json' ]" "explicitly empty global trace2.eventTarget over a vault system target ($run_as): disabled, no trace written, not refused"; done
+
+# --- round 12: pushes that git cannot perform write nothing, so a vault destination there is not refused (checked under real script and mutant) ---
+pdsucc() { # $1=name; remaining args = config commands applied after pdbase
+  local n="$1"; shift; pdn=$((${pdn:-0}+1))
+  for run_as in REAL MUT; do setup_home "pds$pdn-$run_as"; pdbase; for c in "$@"; do eval "$c"; done; b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+    ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && ! git -C '$H/Notes' rev-parse -q --verify refs/heads/review >/dev/null && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md'" "vault origin, $n ($run_as): git cannot push, so not refused, vault untouched, ledger commit made"; done
+}
+P='$H/Documents/PRDs'
+pdsucc "push.default=nothing" "git -C $P config push.default nothing"
+pdsucc "simple without upstream" ":"
+pdsucc "simple, upstream branch name differs" "git -C $P config branch.review.remote origin" "git -C $P config branch.review.merge refs/heads/other"
+pdsucc "upstream without an upstream" "git -C $P config push.default upstream"
+pdsucc "detached HEAD" "git -C $P checkout -q --detach"
+pdsucc "explicit refspec whose source does not exist" "git -C $P config push.default current" "git -C $P config remote.origin.push refs/heads/nonexistent:refs/heads/zz"
+pdsucc "push.default=nothing with a recursive-submodule policy" "git -C $P config push.default nothing" "git -C $P config push.recurseSubmodules on-demand"
+# alias cannot shadow a builtin
+for run_as in REAL MUT; do setup_home "alias-$run_as"; git -C "$H/Documents/PRDs" config alias.push "!touch $H/Notes/aliasmark"; git -C "$H/Documents/PRDs" config alias.pull "!touch $H/Notes/aliasmark"; b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ ! -e '$H/Notes/aliasmark' ]" "alias.push / alias.pull ($run_as): git never lets an alias shadow a builtin, so nothing runs and the guard does not refuse"; done
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]

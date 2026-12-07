@@ -199,7 +199,7 @@ _nv_gv() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE -
 _nv_rp() { realpath -m -- "$1" 2>/dev/null || printf '%s' "$1"; }   # symlinks resolved on the longest existing prefix
 _nv_in() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }           # $1 equals or lies under $2
 _nv_id() { stat -Lc '%d:%i' -- "$1" 2>/dev/null; }
-_nv_refuse() { echo "vibeloop-measure: REFUSED: $1 resolves to the Notes vault (A1296 Notes safety); no effect ran" >&2; exit 78; }
+_nv_refuse() { echo "vibeloop-measure: REFUSED: $1 resolves to the Notes vault, or cannot be verified (A1296 Notes safety); no effect ran" >&2; exit 78; }
 _nv_meta() { # $1=path [$2=v: neutral probes] -> _nv_a (nearest existing dir), _nv_gd/_nv_cd/_nv_tl = real git dir, common dir, work-tree top ('' if none)
   local gx=_nv_g; [ "${2:-}" = v ] && gx=_nv_gv
   _nv_a="$1"; while [ ! -d "$_nv_a" ] && [ "$_nv_a" != / ]; do _nv_a="$(dirname "$_nv_a")"; done
@@ -258,7 +258,7 @@ _nv_gitclose() { # $1=label $2=repo/work-tree dir [$3=depth] [$4=v] [$5=nosub]: 
     [[ "$sub" == 160000\ * ]] || continue; sub="${sub#*$'\t'}"; [ -e "$base/$sub/.git" ] || continue
     _nv_meta "$base/$sub" v; id="$(_nv_id "$_nv_gd")"; case " ${_nv_subseen[*]-} " in *" $id "*) continue;; esac; _nv_subseen+=("$id")
     for p in "$_nv_gd" "$_nv_cd" "$_nv_tl"; do [ -n "$p" ] && { _nv_hit "$p" && _nv_refuse "$1 submodule $sub"; _nv_hitid "$p" && _nv_refuse "$1 submodule $sub"; }; done
-    [ "$_nv_pr" = 1 ] && _nv_pushdest "$1 submodule $sub push destination" "$base/$sub" v "$_nv_prn"
+    [ "$_nv_pr" = 1 ] && [ "$_nv_nopush" != 1 ] && _nv_pushdest "$1 submodule $sub push destination" "$base/$sub" v "$_nv_prn"
     _nv_gitclose "$1 submodule $sub" "$base/$sub" $((depth + 1)) v
   done < <($gx -C "$base" ls-files -s -z 2>/dev/null)
 }
@@ -300,7 +300,35 @@ _nv_rewrite() { # $1=repo dir $2=raw url -> url after git's own rewriting for a 
   done
   printf '%s' "$u"
 }
-_nv_prn=''
+_nv_prn=''; _nv_nopush=0
+_nv_nlscan() { # $1=label $2=dir $3=gx: DESIGN DECISION (fail closed): any destination-bearing config value containing a newline or CR is refused,
+  # so no value can ever be split into several destinations; a newline in such a value is never legitimate here
+  local rec v
+  while IFS= read -r -d '' rec; do
+    v="${rec#*$'\n'}"; case "$v" in *$'\n'*|*$'\r'*) _nv_refuse "$1 (a destination-bearing config value contains a newline)";; esac
+  done < <($3 -C "$2" config -z --get-regexp '^(remote\..*\.(url|pushurl|push)|url\..*\.(insteadof|pushinsteadof)|branch\..*\.(remote|pushremote|merge)|remote\.pushdefault|push\.default|submodule\..*\.url)$' 2>/dev/null)
+}
+_nv_canpush() { # $1=dir $2=branch $3=remote $4=remote-is-a-configured-name: can the script's plain `git push` write ANY destination? (modelled on real git 2.53)
+  local d="$1" br="$2" r="$3" pd am bru bm
+  if [ "$4" = 1 ]; then   # an explicit remote.<r>.push refspec is used whatever push.default says; it writes only if its source resolves (or it deletes / globs)
+    local v src rs=0; while IFS= read -r v; do
+      [ -n "$v" ] || continue; src="${v#+}"; src="${src%%:*}"; rs=1
+      case "$src" in ""|*\**) return 0;; esac; $_nv_gx -C "$d" rev-parse -q --verify "$src" >/dev/null 2>&1 && return 0
+    done < <($_nv_gx -C "$d" config --get-all "remote.$r.push" 2>/dev/null)
+    [ "$rs" = 1 ] && return 1
+  fi
+  [ -n "$br" ] || return 1                                                                                 # detached HEAD: "not currently on a branch"
+  pd="$($_nv_gx -C "$d" config --get push.default 2>/dev/null)"; pd="${pd:-simple}"
+  am="$($_nv_gx -C "$d" config --type=bool --get push.autoSetupRemote 2>/dev/null)"
+  bru="$($_nv_gx -C "$d" config --get "branch.$br.remote" 2>/dev/null)"; bm="$($_nv_gx -C "$d" config --get "branch.$br.merge" 2>/dev/null)"
+  case "$pd" in
+    nothing) return 1;;
+    upstream) [ -n "$bm" ] || [ "$am" = true ];;
+    simple) [ "$am" = true ] && return 0; [ "$r" != "${bru:-origin}" ] && return 0   # triangular: behaves like current
+            [ "$bru" = "$r" ] && [ "$bm" = "refs/heads/$br" ];;
+    *) return 0;;   # current, matching, unknown: may write (conservative)
+  esac
+}
 _nv_pushdest() { # $1=label $2=repo dir [$3=v] [$4=forced remote name]: the destination of the plain `git push` of that repo (fetch/pull sources only read).
   # $4 is the recursive-submodule case (observed on git 2.53): when the superproject pushes to a NAMED remote, `--recurse-submodules` pushes the
   # submodule to the remote of the SAME NAME in the submodule (its own pushRemote/pushDefault are ignored; no such remote = no push); when the
@@ -318,6 +346,10 @@ _nv_pushdest() { # $1=label $2=repo dir [$3=v] [$4=forced remote name]: the dest
     [ -n "$r" ] || { [ "${#rs[@]}" -eq 1 ] && r="${rs[0]}"; }; [ -n "$r" ] || r=origin
   fi
   r_is_name=0; for k in "${rs[@]}"; do [ "$k" = "$r" ] && r_is_name=1; done
+  _nv_nlscan "$lbl" "$d" "$_nv_gx"
+  if [ -z "${3:-}" ]; then   # the script's own top-level push: does git's real behaviour let it write at all (push.default=nothing, no usable upstream ...)?
+    _nv_canpush "$d" "$br" "$r" "$r_is_name" || { _nv_nopush=1; return 0; }
+  fi
   [ -z "${3:-}" ] && { _nv_prn=''; [ "$r_is_name" = 1 ] && _nv_prn="$r"; }   # the top-level PRD push decides the name passed down to submodules
   [ -n "${4:-}" ] && [ "$r_is_name" != 1 ] && return 0                       # forced name absent in the submodule: git pushes nothing there
   if [ "$r_is_name" = 1 ]; then mapfile -t us < <($_nv_gx -C "$d" remote get-url --push --all "$r" 2>/dev/null)
