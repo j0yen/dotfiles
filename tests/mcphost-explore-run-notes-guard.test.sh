@@ -17,6 +17,14 @@
 # naming the vault by url, pushurl, file:// (percent-encoded, spaces), relative
 # path, branch.*.pushRemote, branch.*.remote path, insteadOf and pushInsteadOf;
 # and no false refusal when a read-only remote that is not pulled/pushed names it.
+# CLASSES (r4): (1) any symlink at ANY depth below a write root (git dir/common
+# dir incl. nested reflog dirs, evidence/work/log/ledger dirs, release-build
+# dirs) resolving into the vault; (2) probes see the SAME git config as the real
+# operation (GIT_CONFIG_COUNT is not unset; only trace targets are refused);
+# (3) the remote git itself selects, per direction (fetch for pull, push unless
+# EXPLOREFIRST_NO_PUSH=1), with insteadOf/pushInsteadOf and file://authority
+# decoding; (4) oracle compares path boundaries (a vault-archive sibling is not
+# the vault) and counts writes under the case's own vault only.
 # ORACLE: a mutant (guard deleted) must produce a vault snapshot change or a
 # recorded WRITE git call (add/commit/push/pull/merge/checkout/fetch/worktree/
 # reset...; read-only tag/rev-parse/remote listings never count) matching the
@@ -62,7 +70,8 @@ assert_eq "$(grep -c notes_guard_all "$mut/.local/bin/mcphost-explore-run.sh")" 
 
 # fresh: build an isolated case (sets cdir home vault prd crate up gl + env)
 fresh() {
-  unset GIT_WORK_TREE GIT_DIR GIT_TRACE
+  unset GIT_WORK_TREE GIT_DIR GIT_TRACE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1
+  export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@test.local GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@test.local
   cdir="$cases/$1"; rm -rf "$cdir"; mkdir -p "$cdir/home/repos"
   home="$cdir/home"; vault="$home/Notes"
   G init -q "$vault"; ( cd "$vault" && echo n > n.md && G add n.md && G commit -q -m init )
@@ -78,7 +87,7 @@ fresh() {
   unset SUMMA_VAULT MEMORY_SYNC_REPO GIT_WORK_TREE GIT_DIR GIT_TRACE
 }
 snap() { # full vault state incl. .git
-  ( unset GIT_TRACE GIT_DIR GIT_WORK_TREE; cd "$vault" && G rev-parse HEAD && G for-each-ref && G reflog && find . -printf '%p %s %T@\n' | sort ) 2>&1
+  ( unset GIT_TRACE GIT_DIR GIT_WORK_TREE GIT_CONFIG_COUNT; export HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1; cd "$vault" && G rev-parse HEAD && G for-each-ref && G reflog && find . -printf '%p %s %T@\n' | sort ) 2>&1
 }
 write_calls_into_vault() { # WRITE git calls (not listings) resolving into the vault
   local d c rv; rv="$(realpath -m "$vault")"
@@ -107,6 +116,14 @@ runbad() {
   after="$(snap)"
   ev="$(diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | grep '^[<>]'; write_calls_into_vault)"
   assert_eq "$([ -n "$ev" ] && printf '%s\n' "$ev" | grep -qE -- "$pat" && echo hit)" "hit" "mutant: $label wrote its own vault where expected ($pat)"
+}
+# runguard LABEL SETUP: refusal-only (a read direction names the vault; nothing in the vault is written even without the guard)
+runguard() {
+  local label="$1" setup="$2" before after rc
+  fresh "r-$label"; "$setup"; before="$(snap)"
+  "$RUNNER" >"$cdir/out" 2>"$cdir/err" </dev/null; rc=$?; after="$(snap)"
+  assert_eq "$rc" "64" "guarded: $label exit"
+  assert_eq "$([ "$before" = "$after" ] && echo same)" "same" "guarded: $label vault snapshot unchanged"
 }
 # runok LABEL SETUP [nobin] [check-file]: reachable success for a fixed route (non-vault target gets past the guard and lands its first guarded effect)
 runok() {
@@ -169,6 +186,23 @@ o_build()   { :; }
 o_objects() { cp -a "$prd/.git/objects" "$cdir/extobj"; rm -rf "$prd/.git/objects"; ln -s "$cdir/extobj" "$prd/.git/objects"; }
 o_push()    { pushsetup; unset EXPLOREFIRST_NO_PUSH; }
 
+s_trace2_cfg()  { G config --file "$home/.gitconfig" trace2.eventTarget "$vault/ev.json"; }
+s_cfg_pushremote() { pushsetup; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=branch.side.pushRemote GIT_CONFIG_VALUE_0="$vault"; unset EXPLOREFIRST_NO_PUSH; }
+s_release_link() { mkdir -p "$vault/rel" "$BUILD_TARGET_ROOT/vibeloop-build-1.2.3"; ln -s "$vault/rel" "$BUILD_TARGET_ROOT/vibeloop-build-1.2.3/release"; }
+s_reflog_link() { G -C "$prd" checkout -q -b topic/side; mkdir -p "$vault/rl"; mv "$prd/.git/logs/refs/heads/topic" "$vault/rl/topic"; ln -s "$vault/rl/topic" "$prd/.git/logs/refs/heads/topic"; }
+s_raw_pushinsteadof() { pushsetup; G init -q --bare "$cdir/extbare"; G -C "$prd" config branch.side.remote "$cdir/extbare"; G -C "$prd" config "url.$vault.pushInsteadOf" "$cdir/extbare"; unset EXPLOREFIRST_NO_PUSH; }
+s_push_authority() { pushsetup; G -C "$prd" remote set-url --push origin "file://example.invalid$vault"; unset EXPLOREFIRST_NO_PUSH; }
+s_push_localhost() { pushsetup; G -C "$prd" remote set-url --push origin "file://localhost$vault"; unset EXPLOREFIRST_NO_PUSH; }
+s_sole_vault()  { G -C "$prd" remote remove origin; G -C "$prd" remote add only "$vault"; }
+s_publish_fetch_vault_pull() { G -C "$prd" remote set-url origin "$vault"; }
+o_release()  { mkdir -p "$cdir/extrel" "$BUILD_TARGET_ROOT/vibeloop-build-1.2.3"; ln -s "$cdir/extrel" "$BUILD_TARGET_ROOT/vibeloop-build-1.2.3/release"; }
+o_reflog()   { G -C "$prd" checkout -q -b topic/side; mkdir -p "$cdir/extrl"; mv "$prd/.git/logs/refs/heads/topic" "$cdir/extrl/topic"; ln -s "$cdir/extrl/topic" "$prd/.git/logs/refs/heads/topic"; }
+o_cfgident() { unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=cfgid GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=cfg@id.local; }
+o_publish()  { pushsetup; G init -q --bare "$cdir/pub.git"; G -C "$prd" remote add publish "$vault"; G -C "$prd" remote set-url --push publish "$cdir/pub.git"; G -C "$prd" config branch.side.pushRemote publish; unset EXPLOREFIRST_NO_PUSH; }
+o_nopush_vault_pushurl() { G -C "$prd" remote set-url --push origin "$vault"; }
+o_raw_pushremote() { pushsetup; G init -q --bare "$cdir/extbare2"; G -C "$prd" config branch.side.pushRemote "$cdir/extbare2"; unset EXPLOREFIRST_NO_PUSH; }
+o_sibling()  { G clone -q "$up" "$home/Notes-archive" 2>/dev/null; prd="$home/Notes-archive"; ( cd "$prd" && mkdir -p notes vibeloop && : > notes/dream-log.md ); export EXPLOREFIRST_PRD_DIR="$prd"; }
+
 runbad prd-env          s_prd_env 64 "" 'evidence/mcp-host'
 runbad prd-alias        s_prd_alias 64 "" 'evidence/mcp-host'
 runbad prd-dotdot       s_prd_dotdot 64 "" 'evidence/mcp-host'
@@ -205,10 +239,26 @@ runbad "sp ace push-pushurl" s_push_pushurl 64 "" 'refs/heads/side'
 runbad "sp ace file-pct"   s_push_file_pct 64 "" 'refs/heads/side'
 # GIT_WORK_TREE / GIT_TRACE alone: neutralized, so the run is legitimate and the vault stays untouched; the mutant writes the vault
 runbad git-work-tree    s_git_work_tree 0 "" 'incoming.txt'
-runbad trace-legit      s_trace_legit 0 "" 'trace.log'
+runbad trace-env        s_trace_legit 64 "" 'trace.log'
+
+runbad trace2-config    s_trace2_cfg 64 "" 'ev.json'
+runbad config-injected-pushremote s_cfg_pushremote 64 "" 'refs/heads/side'
+runbad release-symlink  s_release_link 64 nobin 'rel/mcphost'
+runbad reflog-symlink   s_reflog_link 64 "" 'rl/topic'
+runbad raw-pushinsteadof s_raw_pushinsteadof 64 "" 'refs/heads/side'
+runbad push-authority   s_push_authority 64 "" 'refs/heads/side'
+runbad push-localhost   s_push_localhost 64 "" 'refs/heads/side'
+runguard sole-remote-vault-fetch s_sole_vault
+runguard origin-fetch-vault s_publish_fetch_vault_pull
+# oracle self-check: a path-prefix sibling of the vault is not the vault
+fresh oracle; printf '%s|%s\n' "$vault-archive/x" "-C x push origin" "$vault/x" "-C x tag -l" "$vault/x" "-C x rev-parse HEAD" > "$gl"
+assert_eq "$(write_calls_into_vault | wc -l)" "0" "oracle: sibling prefix and read-only listings are not vault writes"
+printf '%s|%s\n' "$vault/sub" "-C x push origin" > "$gl"
+assert_eq "$(write_calls_into_vault | wc -l)" "1" "oracle: a push under the vault counts"
 
 # reachable-success control for each fixed route (external destination of the same shape)
 runok trace-outside o_trace
+assert_eq "$([ -s "$cdir/trace.log" ] && echo traced)" "traced" "success: non-vault GIT_TRACE keeps working"
 runok ledger-symlink-external o_ledger
 runok marker-symlink-external o_marker
 runok workrun-symlink-external o_workrun
@@ -218,6 +268,17 @@ runok objects-symlink-external o_objects
 runok push-nonvault-remote o_push
 assert_eq "$(G -C "$up" rev-parse side 2>/dev/null)" "$(G -C "$prd" rev-parse HEAD)" "success: push reached the non-vault remote"
 runok "sp ace push-nonvault" o_push
+runok release-symlink-external o_release nobin
+assert_eq "$([ -x "$cdir/extrel/mcphost" ] && echo built)" "built" "success: release-symlink-external build output landed outside the vault"
+runok reflog-symlink-external o_reflog
+runok config-identity-injected o_cfgident
+assert_eq "$(G -C "$prd" log -1 --format=%an)" "cfgid" "success: GIT_CONFIG_COUNT identity was used for the pack commit"
+runok publish-fetch-vault-pushurl-external o_publish
+assert_eq "$(G -C "$cdir/pub.git" rev-parse side 2>/dev/null)" "$(G -C "$prd" rev-parse HEAD)" "success: push reached publish's own pushurl"
+runok nopush-unused-vault-pushurl o_nopush_vault_pushurl
+runok raw-pushremote-no-rewrite o_raw_pushremote
+assert_eq "$(G -C "$cdir/extbare2" rev-parse side 2>/dev/null)" "$(G -C "$prd" rev-parse HEAD)" "success: raw pushRemote path received the push"
+runok vault-archive-sibling o_sibling
 runok ro-remote-names-vault s_ro_remote
 assert_eq "$(G -C "$up" rev-parse side 2>/dev/null)" "$(G -C "$prd" rev-parse HEAD)" "success: ro-remote case still pushed to its real remote"
 

@@ -79,25 +79,32 @@ WORK="${EXPLOREFIRST_WORK:-}"
 # This script runs git writes (pull/add/commit/push) and file writes under
 # PRD_DIR/LOG/WORK/TMPDIR and the release-build dirs, and reads CRATE. None of
 # those may reach the Notes vault (the reviewed activation contract owns it)
-# by any route: env override, symlink (including a dangling or pre-existing
-# symlink at a derived path), "..", subdirectory, linked worktree,
-# core.worktree, git metadata inside or symlinked into the vault, or a pull/push
-# destination naming the vault. The guard decides BEFORE any write (no
-# mkdir/mktemp/log line; its own git probes run read-only with tracing off);
-# refusal goes to stderr only. A host with no vault passes.
+# by any route: env override, symlink at ANY depth below a write root (a
+# pre-existing or dangling symlink, git metadata included), "..", subdirectory,
+# linked worktree, core.worktree, git metadata inside the vault, a trace
+# target, or the pull/push destination git itself would select. The guard
+# decides BEFORE any write (no mkdir/mktemp/log line; its own git probes run
+# read-only, same config as the real operation, tracing neutralised);
+# refusal goes to stderr only (64 = vault route, 78 = guard could not decide).
+# A host with no vault passes; non-vault operation keeps its environment
+# (GIT_CONFIG_*, GIT_TRACE*) untouched; only repository-redirecting GIT_* vars
+# are unset so `git -C <target>` operates on the target.
 # Accepted limits: bind mounts of a vault subtree, hardlinked output files,
 # check-versus-use races, SYN (executed, not written), GIT_CONFIG_GLOBAL/SYSTEM
-# files and git hooks, pushInsteadOf rewrites of an unregistered raw URL.
-for _gv in $(compgen -e | grep -E '^GIT_(TRACE.*|DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|CONFIG_(COUNT|PARAMETERS|KEY_.*|VALUE_.*))$'); do unset "$_gv"; done
+# files that name a vault target other than trace2, git hooks.
+for _gv in $(compgen -e | grep -E '^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX)$'); do unset "$_gv"; done
+_nenv=(-u GIT_CONFIG)   # probes only: GIT_CONFIG affects `git config`; tracing must not write
+for _gv in $(compgen -e | grep -E '^GIT_TRACE'); do _nenv+=(-u "$_gv"); done
 _nvaults=()
 for _v in "$HOME/Notes" "$HOME/repos/notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}"; do
   [ -n "$_v" ] && [ -d "$_v" ] && _nvaults+=("$(realpath -- "$_v")")
 done
-_nin() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }   # $1 equals/inside $2
+_nin() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }   # $1 equals/inside $2 (path-boundary aware)
 _nid() { stat -Lc %d:%i -- "$1" 2>/dev/null; }
 _nrefuse() { echo "mcphost-explore-run: refusing: $1 resolves to the Notes vault (A1296 Notes safety)" >&2; exit 64; }
-_ngit() { git --no-optional-locks -C "$1" rev-parse --path-format=absolute "$2" 2>/dev/null; }
-_ncfg() { git --no-optional-locks -C "$1" config --get "$2" 2>/dev/null; }
+_g() { env "${_nenv[@]}" GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0 git --no-optional-locks "$@"; }   # env 0 overrides trace2.*Target config
+_ngit() { _g -C "$1" rev-parse --path-format=absolute "$2" 2>/dev/null; }
+_ncfg() { _g -C "$1" config --get "$2" 2>/dev/null; }
 notes_path_guard() { # $1=name $2=path: resolved path (longest existing prefix + rest), or any ancestor, is a vault
   local t a vr
   t="$(realpath -m -- "$2" 2>/dev/null)" || return 0
@@ -111,15 +118,33 @@ notes_path_guard() { # $1=name $2=path: resolved path (longest existing prefix +
     done
   done
 }
-notes_children_guard() { # $1=name $2=dir: every existing child (incl. dangling symlinks) of a write root
-  local c
+nv_tree_clear() { # $1=name $2=root: no symlink at any depth below root resolves into the vault
+  local l
   [ -d "$2" ] || return 0
-  while IFS= read -r -d '' c; do notes_path_guard "$1" "$c"; done < <(find "$2" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+  while IFS= read -r -d '' l; do
+    if [ "$l" = NVTIMEOUT ]; then echo "mcphost-explore-run: refusing: cannot scan $1 (A1296 Notes safety)" >&2; exit 78; fi
+    notes_path_guard "$1 symlink $l" "$l"
+  done < <({ ionice -c3 nice -n19 timeout 60 find -P "$2" -type l -print0 2>/dev/null; [ $? -ne 124 ] || printf 'NVTIMEOUT\0'; })
+}
+nv_rewrite() { # $1=repo $2=url $3=push(1/0): url.<base>.[push]insteadOf, longest prefix wins, like git
+  local rec k v base best bl want
+  for want in $([ "$3" = 1 ] && echo pushinsteadof) insteadof; do
+    best=""; bl=0
+    while IFS= read -r -d '' rec; do
+      k="${rec%%$'\n'*}"; v="${rec#*$'\n'}"
+      case "$k" in url.*."$want") ;; *) continue ;; esac
+      base="${k#url.}"; base="${base%."$want"}"
+      case "$2" in "$v"*) if [ "${#v}" -gt "$bl" ]; then bl="${#v}"; best="$base${2#"$v"}"; fi ;; esac
+    done < <(_g -C "$1" config -z --get-regexp '^url\..*\.(pushinsteadof|insteadof)$' 2>/dev/null)
+    if [ "$bl" -gt 0 ]; then printf '%s\n' "$best"; return; fi
+  done
+  printf '%s\n' "$2"
 }
 notes_url_guard() { # $1=name $2=target-dir $3=remote URL or path
   local u="$3" p
   case "$u" in
-    file://*) p="${u#file://}"; p="${p#localhost}"; p="$(printf '%b' "$(printf '%s' "$p" | sed 's/%\(..\)/\\x\1/g')")" ;;
+    file://*) p="${u#file://}"; case "$p" in /*) ;; *) p="/${p#*/}" ;; esac   # any authority means the local path
+              p="$(printf '%b' "$(printf '%s' "$p" | sed 's/%\(..\)/\\x\1/g')")" ;;
     *://*) return 0 ;;
     /*|./*|../*) p="$u" ;;
     *:*) return 0 ;;
@@ -128,46 +153,53 @@ notes_url_guard() { # $1=name $2=target-dir $3=remote URL or path
   case "$p" in /*) ;; *) p="$2/$p" ;; esac
   notes_path_guard "$1 destination" "$p"; notes_repo_guard "$1 destination" "$p" 0
 }
+nv_remote_urls() { # $1=repo $2=name-or-url $3=push(1/0): the URLs git would use for that remote value
+  if _g -C "$1" remote get-url "$2" >/dev/null 2>&1; then
+    _g -C "$1" remote get-url --all $([ "$3" = 1 ] && echo --push) "$2" 2>/dev/null
+  else nv_rewrite "$1" "$2" "$3"; fi
+}
 notes_repo_guard() { # $1=name $2=dir $3=check-remotes(1/0): git identity of the target
-  local a vr x vgc gc cur pullr pushr r u l
+  local a vr x vgc gc gd cur pullr pushr nrem u t
   a="$(realpath -m -- "$2" 2>/dev/null)" || return 0
   while [ ! -d "$a" ] && [ "$a" != / ]; do a="$(dirname "$a")"; done
-  gc="$(_ngit "$a" --git-common-dir)"
+  gc="$(_ngit "$a" --git-common-dir)"; gd="$(_ngit "$a" --git-dir)"
   [ -n "$gc" ] || return 0
   for vr in "${_nvaults[@]}"; do
     vgc="$(_ngit "$vr" --git-common-dir)"
-    for x in "$gc" "$(_ngit "$a" --git-dir)" "$(_ngit "$a" --show-toplevel)"; do
+    for x in "$gc" "$gd" "$(_ngit "$a" --show-toplevel)"; do
       [ -n "$x" ] || continue
       x="$(realpath -m -- "$x")"
       _nin "$x" "$vr" && _nrefuse "$1"
       [ -n "$vgc" ] && [ "$(_nid "$x")" = "$(_nid "$vgc")" ] && _nrefuse "$1"
     done
   done
-  # git metadata symlinked out of the repository (e.g. objects -> vault objects)
-  for x in "$(_ngit "$a" --git-dir)" "$gc"; do
-    while IFS= read -r -d '' l; do notes_path_guard "$1 git metadata" "$l"; done < <(find "$x" -maxdepth 3 -type l -print0 2>/dev/null)
+  nv_tree_clear "$1 git metadata" "$gd"; [ "$gc" = "$gd" ] || nv_tree_clear "$1 git metadata" "$gc"
+  for t in trace2.normalTarget trace2.eventTarget trace2.perfTarget; do   # real operation must not trace into the vault
+    while IFS= read -r u; do [ -n "$u" ] && notes_path_guard "$1 $t" "$u"; done < <(_g -C "$a" config --get-all "$t" 2>/dev/null)
   done
   [ "${3:-0}" = 1 ] || return 0
-  # only the remotes this script actually pulls from / pushes to
-  cur="$(git --no-optional-locks -C "$a" symbolic-ref -q --short HEAD 2>/dev/null)"
-  pullr="$(_ncfg "$a" "branch.$cur.remote")"; pullr="${pullr:-origin}"
-  pushr="$(_ncfg "$a" "branch.$cur.pushRemote")"
-  [ -n "$pushr" ] || pushr="$(_ncfg "$a" remote.pushDefault)"
-  [ -n "$pushr" ] || pushr="$pullr"
-  for r in "$pullr" "$pushr"; do
-    if git --no-optional-locks -C "$a" remote get-url "$r" >/dev/null 2>&1; then
-      for l in "" --push; do
-        while IFS= read -r u; do notes_url_guard "$1" "$a" "$u"; done < <(git --no-optional-locks -C "$a" remote get-url --all $l "$r" 2>/dev/null)
-      done
-    else   # not a configured remote: git treats the value as a URL/path itself
-      notes_url_guard "$1" "$a" "$r"
-      notes_url_guard "$1" "$a" "$(git --no-optional-locks -C "$a" ls-remote --get-url "$r" 2>/dev/null)"
-    fi
-  done
+  # the remote git itself selects, in the direction the script actually uses
+  cur="$(_g -C "$a" symbolic-ref -q --short HEAD 2>/dev/null)"
+  nrem="$(_g -C "$a" remote 2>/dev/null)"
+  pullr="$(_ncfg "$a" "branch.$cur.remote")"
+  [ -n "$pullr" ] || { [ "$(printf '%s\n' "$nrem" | grep -c .)" = 1 ] && pullr="$nrem"; }
+  pullr="${pullr:-origin}"
+  while IFS= read -r u; do notes_url_guard "$1" "$a" "$u"; done < <(nv_remote_urls "$a" "$pullr" 0)
+  if [ "${EXPLOREFIRST_NO_PUSH:-0}" != 1 ]; then
+    pushr="$(_ncfg "$a" "branch.$cur.pushRemote")"
+    [ -n "$pushr" ] || pushr="$(_ncfg "$a" remote.pushDefault)"
+    [ -n "$pushr" ] || pushr="$(_ncfg "$a" "branch.$cur.remote")"
+    [ -n "$pushr" ] || { [ "$(printf '%s\n' "$nrem" | grep -c .)" = 1 ] && pushr="$nrem"; }
+    pushr="${pushr:-origin}"
+    while IFS= read -r u; do notes_url_guard "$1" "$a" "$u"; done < <(nv_remote_urls "$a" "$pushr" 1)
+  fi
 }
 notes_guard_all() {
   [ "${#_nvaults[@]}" -gt 0 ] || return 0
-  local n p
+  local n p v built tag root
+  for p in $(compgen -e | grep -E '^GIT_TRACE'); do   # env trace targets (real operation inherits them)
+    v="${!p}"; case "$v" in ""|0|1|2|3|4|5|6|7|8|9|true|false) ;; *) notes_path_guard "$p" "$v" ;; esac
+  done
   notes_path_guard PRD_DIR "$PRD_DIR"; notes_repo_guard PRD_DIR "$PRD_DIR" 1
   notes_path_guard CRATE "$CRATE";     notes_repo_guard CRATE "$CRATE" 0
   for p in LOG:"$LOG" LOG_DIR:"$(dirname "$LOG")" EVD:"$EVD" WEEKS_DIR:"$WEEKS_DIR" WEEK_MARKER:"$WEEKS_DIR/$(iso_week)" \
@@ -175,12 +207,21 @@ notes_guard_all() {
            WORK:"$WORK" WORK_RUN:"$WORK/explore-run" WORK_PACK:"$WORK/pack" TMPDIR:"${TMPDIR:-/tmp}"; do
     n="${p%%:*}"; [ -n "${p#*:}" ] && notes_path_guard "$n" "${p#*:}"
   done
-  notes_children_guard EVD "$EVD"; notes_children_guard WEEKS_DIR "$WEEKS_DIR"
-  [ -n "$WORK" ] && notes_children_guard WORK "$WORK"
+  for p in LOG_DIR:"$(dirname "$LOG")" EVD:"$EVD" WEEKS_DIR:"$WEEKS_DIR" LEDGER_DIR:"$(dirname "$LEDGER")" DREAM_LOG_DIR:"$(dirname "$DREAM_LOG")" WORK:"$WORK"; do
+    [ -n "${p#*:}" ] && nv_tree_clear "${p%%:*}" "${p#*:}"
+  done
   if [ -z "${EXPLOREFIRST_MCPHOST_BIN:-}" ]; then   # release-build destinations (vibeloop-target-root.sh)
     . "$HERE/../lib/vibeloop-target-root.sh"
-    notes_path_guard BUILD_WORKTREE_ROOT "$HOME/.cache/vibeloop-build"; notes_children_guard BUILD_WORKTREE_ROOT "$HOME/.cache/vibeloop-build"
-    notes_path_guard BUILD_TARGET_ROOT "$(cargo_target_root)"; notes_children_guard BUILD_TARGET_ROOT "$(cargo_target_root)"
+    root="$(cargo_target_root)"
+    tag="$(_g -C "$CRATE" tag -l 'v*' --sort=-v:refname 2>/dev/null | head -1)"; built="${tag#v}"
+    notes_path_guard BUILD_WORKTREE_ROOT "$HOME/.cache/vibeloop-build"; notes_path_guard BUILD_TARGET_ROOT "$root"
+    if [ -n "$built" ]; then
+      notes_path_guard BUILD_WORKTREE "$HOME/.cache/vibeloop-build/mcphost-$built"
+      notes_path_guard BUILD_TARGET "$root/vibeloop-build-$built"
+      notes_path_guard BUILD_BINARY "$root/vibeloop-build-$built/release/mcphost"
+    fi
+    nv_tree_clear BUILD_WORKTREE_ROOT "$HOME/.cache/vibeloop-build"
+    for p in "$root"/vibeloop-build-*; do [ -e "$p" ] || [ -L "$p" ] || continue; notes_path_guard BUILD_TARGET "$p"; nv_tree_clear BUILD_TARGET "$p"; done
   fi
 }
 notes_guard_all
