@@ -1090,6 +1090,11 @@ FAKEWB
 if [ "${1:-}" = "--circuit-gate" ]; then  # read-only W1 gate for wip-redrive.sh and the seat: prints "<ok|defer|unparsable> last_op=.. resets=.. why=..", exit 0 ok / 1 defer / 2 unparsable
   circuit_gate; rc=$?; echo "$CG_V last_op=$CG_OP resets=$CG_RESETS why=\"$CG_WHY\""; exit "$rc"; fi
 if [ "${1:-}" = "--selftest" ]; then
+  # Deterministic clock, SELFTEST ONLY (defined inside this branch; production never reaches it): `date` is shadowed so the shared lib's wp_gate/wp_arm and every
+  # fixture see RW_SELFTEST_CLOCK (epoch, default 2026-11-01 12:00 local, before EXPIRES) instead of the wall clock; relative `-d +1 hour` specs resolve from it (GNU date rejects `@epoch +1 hour`, so they are anchored as `1970-01-01 UTC +N seconds +1 hour`).
+  RW_SELFTEST_CLOCK=${RW_SELFTEST_CLOCK:-$(command date -d '2026-11-01 12:00:00' +%s)}
+  date(){ local a=() hasd=0 prev= x; for x in "$@"; do if [ "$prev" = -d ]; then hasd=1; case "$x" in [+-]*) x="1970-01-01 00:00:00 UTC +$RW_SELFTEST_CLOCK seconds $x";; esac; fi; case "$x" in --date=*) hasd=1;; esac; a+=("$x"); prev=$x; done; [ "$hasd" = 1 ] || a=(-d "@$RW_SELFTEST_CLOCK" "${a[@]}"); command date "${a[@]}"; }
+  export -f date; export RW_SELFTEST_CLOCK   # -d is honoured at any argv position; exported so `bash -c` children (the wp_gate premise runner) read the same clock
   # RWH4: hermetic - no host path, env var or state.db is needed; the lib falls back to the one next to this script when $HOME has none
   if [ ! -r "$WP_LIB" ]; then WP_LIB=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/watcher-premise.sh; [ -r "$WP_LIB" ] && . "$WP_LIB"; fi
   [ -r "$WP_LIB" ] || { echo "SELFTEST FAIL RWH3 shared lib not readable: $WP_LIB"; exit 1; }

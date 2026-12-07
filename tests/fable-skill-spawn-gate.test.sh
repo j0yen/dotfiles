@@ -41,13 +41,48 @@ jq -e '.hooks.PreToolUse[] | select(.matcher=="Skill") | .hooks[0] | select(.com
   && echo "ok wired first on Skill" || { echo "FAIL not wired first in settings.json"; fail=1; }
 jq -e '[.. | .command? // empty | strings | select(endswith("dream-spawn-gate.sh"))] | length == 0' "$S" >/dev/null \
   && echo "ok old dream-spawn-gate unwired" || { echo "FAIL dream-spawn-gate.sh still wired"; fail=1; }
-# No drift: every live fable-spawn skill on this host pins model: fable + an effort (max|xhigh|high).
-for f in "$HOME"/.claude/skills/*/SKILL.md; do
+# No drift: every repo fable-spawn skill either pins model: fable + an effort (max|xhigh|high) in its frontmatter, or is GOVERNED by
+# .config/skill-routing/policy.json (A1300), in which case the policy itself must carry a valid baseline and, for every route, a model
+# known to the top-level `models` table with an effort that model allows and that is not forbidden (a route flagged `exception: true` may use a forbidden effort). Hermetic: reads the repo, never $HOME.
+R="$(cd "$(dirname "$0")/.." && pwd)"
+POL="$R/.config/skill-routing/policy.json"
+gov_ok() { # $1 = policy file, $2 = skill -> 0 when the skill's routing policy is complete and valid
+  jq -e --arg s "$2" '. as $p | ($p.skills[$s]) as $k | $k != null
+    and ($k.baseline | type == "string") and ($k.routes[$k.baseline] != null)
+    and ($k.routes | length > 0)
+    and ([$k.routes[] | select(.deterministic != true)
+          | (.exception == true) as $x | (.model as $m | .effort as $e | ($p.models[$m] != null) and (($p.models[$m].efforts | index($e)) != null) and (($x) or (($p.forbidden_efforts | index($e)) == null)))
+          | select(. == false)] | length == 0)' "$1" >/dev/null 2>&1; }
+for f in "$R"/.claude/skills/*/SKILL.md; do
   [ -r "$f" ] || continue
   fmx=$(awk 'NR==1&&$0!="---"{exit} NR==1{next} $0=="---"{exit} {print}' "$f")
   printf '%s\n' "$fmx" | grep -qE '^fable-spawn:[[:space:]]*true' || continue
-  if printf '%s\n' "$fmx" | grep -qE '^model:[[:space:]]*fable' && printf '%s\n' "$fmx" | grep -qE '^effort:[[:space:]]*(max|xhigh|high)'; then
-    echo "ok pins $(basename "$(dirname "$f")")"
+  n=$(basename "$(dirname "$f")")
+  if jq -e --arg s "$n" '.skills[$s] != null' "$POL" >/dev/null 2>&1; then
+    gov_ok "$POL" "$n" && echo "ok governed $n: routing policy valid (baseline + every route model/effort)" || { echo "FAIL governed $n: policy.json routing invalid"; fail=1; }
+  elif printf '%s\n' "$fmx" | grep -qE '^model:[[:space:]]*fable' && printf '%s\n' "$fmx" | grep -qE '^effort:[[:space:]]*(max|xhigh|high)'; then
+    echo "ok pins $n"
   else echo "FAIL $f fable-spawn without model: fable + effort max|xhigh|high"; fail=1; fi
+done
+# Mutations: a governed skill that loses its route effort / model / baseline must fail the check (the guard is not a skip).
+# Never vacuous: the policy must be readable, valid JSON and govern at least one skill; the unmutated policy must pass gov_ok; every mutated file
+# must itself be valid JSON and differ from the policy before gov_ok is asked about it (a jq error or a no-op mutation would otherwise "refuse" for the wrong reason).
+[ -d "${T:-}" ] || { echo "FAIL \$T scratch dir not defined"; exit 1; }   # $T = the mktemp -d at the top of this file
+if [ ! -r "$POL" ] || ! jq -e . "$POL" >/dev/null 2>&1; then echo "FAIL policy.json missing/unreadable/invalid: $POL"; fail=1; GOV=""
+else GOV=$(jq -r '.skills | keys[]' "$POL" 2>/dev/null); fi
+[ -n "$GOV" ] || { echo "FAIL governed set is empty (mutation checks would pass vacuously)"; fail=1; }
+mut_refused() { # $1 = label, $2 = mutated file, $3 = skill
+  jq -e . "$2" >/dev/null 2>&1 || { echo "FAIL mutation $1: mutated file is not valid JSON"; fail=1; return; }
+  cmp -s "$2" "$POL" && { echo "FAIL mutation $1: mutation is a no-op (file identical to policy)"; fail=1; return; }
+  gov_ok "$2" "$3" && { echo "FAIL mutation: $1 still passes"; fail=1; } || echo "ok mutation: $1 refused"; }
+for sk in $GOV; do
+  gov_ok "$POL" "$sk" && echo "ok unmutated $sk passes gov_ok" || { echo "FAIL repo policy: $sk invalid"; fail=1; }
+  jq -e --arg s "$sk" '.skills[$s].routes | to_entries | map(select(.value.deterministic != true)) | length > 0' "$POL" >/dev/null || continue
+  jq --arg s "$sk" '.skills[$s].routes |= (to_entries | (map(select(.value.deterministic != true)) | .[0].key) as $k | map(if .key==$k then .value |= del(.effort) else . end) | from_entries)' "$POL" > "$T/mut-effort.json"
+  mut_refused "$sk route without effort" "$T/mut-effort.json" "$sk"
+  jq --arg s "$sk" '.skills[$s].routes |= (to_entries | (map(select(.value.deterministic != true)) | .[0].key) as $k | map(if .key==$k then .value.effort="max" else . end) | from_entries)' "$POL" > "$T/mut-max.json"
+  mut_refused "$sk route with forbidden effort max" "$T/mut-max.json" "$sk"
+  jq --arg s "$sk" '.skills[$s].baseline="nonexistent"' "$POL" > "$T/mut-base.json"
+  mut_refused "$sk dangling baseline" "$T/mut-base.json" "$sk"
 done
 exit $fail

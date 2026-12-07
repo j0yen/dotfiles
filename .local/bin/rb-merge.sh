@@ -17,7 +17,7 @@
 # j0yen/mcphost or j0yen/synthorg (any PR, brief or not), or any PR whose gated row G cites a brief (what/why/evidence), needs an adversarial-pass row for (G, the verdict's COMMIT): the NEWEST
 # one decides. Refusals exit 4 (exit 3 stays attribution-only) with ONE stderr line `ADV-<REASON> <G> <owner/name>#<pr>` and gh is never asked to merge: ADV-MISSING, ADV-STALE (other COMMIT),
 # ADV-NOT-PASS (newest is FAIL/UNVERIFIED), ADV-NOLOG (the log= file is not a non-empty regular file here), ADV-UNCHECKED (row read failed), ADV-COMMIT-SHORT (V's COMMIT is not a full 40-hex), ADV-STALE-HEAD (the ADV row's COMMIT, or the gate's oid, is not the PR's live headRefOid), ADV-WAIVER-BAD.
-# RB_MERGE_ADV_WAIVE=<d-id> skips it only for a controller-authored (agent=controller, via=seat-tick) kind=other row naming this PR with a future until= AND its own `regrade` column = fable-regrader CONFIRM with regrade.ts strictly later than the row's ts (stderr ADV-WAIVED <d-id>; a refusal adds an `ADV-REASON <why>` line).
+# RB_MERGE_ADV_WAIVE=<d-id> skips it only for a controller-authored (agent=controller, via=seat-tick) kind=other row naming this PR with a future until= AND its own `regrade` column = a grader-stamped (ADV_REGRADER_AGENTS: fable-regrader | regrader) CONFIRM with regrade.ts strictly later than the row's ts (stderr ADV-WAIVED <d-id>; a refusal adds an `ADV-REASON <why>` line).
 # A triggered pass reads the PR's headRefOid ONCE (after the ledger read), needs it byte-equal to the ADV row's 40-hex COMMIT, prints `ADV-OK <A-id> <A-ts> <that oid> <owner/name>#<pr>` on stderr before the gate, and the gate's oid must equal it too (the merge pins --match-head-commit to that one value; the oid is pinned at check time, a push after the merge call cannot be seen); an ADV row counts only with ledger via=verifier. Grammar: .local/lib/adv-grammar.sh (the one copy).
 # The ledger is read from the sqlite file wm-decide writes ($WM_DECIDE_STATE or ~/.local/state/swarm-decide), mode=ro, no time window, by .local/lib/rb-merge-adv-check.py.
 # PRE-GATE A (hand PR vtg1; ctl fef9 d-20261023-214417-controller-fef9, Fable a798): before merge-gate and before any `gh pr merge`, the verdict row is read READ-ONLY (sqlite mode=ro; RB_DECISIONS_DB overrides
@@ -44,6 +44,13 @@ if [ $# -eq 5 ] && [ "$4" = "--handoff" ]; then handoff="$5"; set -- "$1" "$2" "
 v="$1"; pr="$2"; repo="$3"
 case "$pr" in ''|*[!0-9]*) echo "rb-merge.sh: pr must be a number, got '$pr'" >&2; usage ;; esac
 case "$repo" in */*) ;; *) echo "rb-merge.sh: repo must be owner/name, got '$repo'" >&2; usage ;; esac
+# FROZEN PRS (gate proof 11-07, quota-mutating-lane-gate-proof-20261107.md P1): a PR listed in the frozen file is refused before the log, the gate and any gh call.
+# File: ${RB_MERGE_FROZEN_FILE:-~/.config/wm-decide/frozen-prs.txt}, one owner/repo#N per line, # comments; absent = no refusal; present but unreadable = refuse (fail closed).
+frozen_file="${RB_MERGE_FROZEN_FILE:-$HOME/.config/wm-decide/frozen-prs.txt}"
+if [ -e "$frozen_file" ]; then
+  if ! frozen_list="$(grep -v '^[[:space:]]*#' "$frozen_file" 2>/dev/null | tr -d ' \t\r')" && [ ! -r "$frozen_file" ]; then echo "rb-merge.sh: FROZEN-PR-UNREADABLE $frozen_file" >&2; exit 6; fi
+  if printf '%s\n' "$frozen_list" | grep -qxF "$repo#$pr"; then echo "rb-merge.sh: FROZEN-PR $repo#$pr" >&2; exit 6; fi
+fi
 # Every call logs to ~/.cache/rb-seat/merge-logs/ (ctl 10-22 11:28 PM: a merge-done row cites this log).
 RB_MERGE_LOG_DIR="${RB_MERGE_LOG_DIR:-$HOME/.cache/rb-seat/merge-logs}"; mkdir -p "$RB_MERGE_LOG_DIR"
 LOG="$RB_MERGE_LOG_DIR/rb-merge-${repo//\//_}-$pr-$(date +%Y%m%dT%H%M%S).log"; echo "rb-merge.sh v=$v pr=$pr repo=$repo at $(date -Is)" >"$LOG"
