@@ -217,21 +217,26 @@ _nv_hit() { local r; for r in "${_nv_roots[@]}"; do _nv_in "$1" "$r" && return 0
 _nv_hitid() { local i; [ -n "$1" ] || return 1; for i in "${_nv_ids[@]}"; do [ "$(_nv_id "$1")" = "$i" ] && return 0; done; return 1; }
 _nv_nice=(); command -v ionice >/dev/null 2>&1 && _nv_nice+=(ionice -c3); command -v nice >/dev/null 2>&1 && _nv_nice+=(nice -n19)
 _nv_seen=(); _nv_walked=(); _nv_subseen=(); _nv_pr=0
+_nv_exempt() { # $1=symlink path $2=git-dir root (resolved): a read-only file reference git never writes, matched ONLY on the path
+  # relative to that root, anchored: config, description, info/exclude, info/attributes, hooks/<one name>. Never anything under logs/ refs/
+  # objects/ modules/ worktrees/, nor index, HEAD, packed-refs, FETCH_HEAD ... (those are written, even through a symlink).
+  case "${1#"$2"/}" in config|description|info/exclude|info/attributes|hooks/?*) case "${1#"$2"/}" in hooks/*/*) return 1;; esac; return 0;; esac; return 1
+}
 _nv_close() { # $1=label $2=dir [$3=meta]: symlink CLOSURE. Scan the dir for symlinks (any depth); each must not resolve into a vault, and
   # each directory symlink is itself followed (visited set on dev:inode, 400-dir bound). Any scan error/timeout/bound refuses.
-  local -a work=("$2") ls=(); local d r l t id n=0 w
+  local -a work=("$2") ls=(); local d r l t id n=0 w rootr=
   while [ "${#work[@]}" -gt 0 ]; do
     d="${work[0]}"; work=("${work[@]:1}"); r="$(_nv_rp "$d")"
     _nv_hit "$r" && _nv_refuse "$1"; _nv_hitid "$r" && _nv_refuse "$1"
     [ -d "$r" ] || continue
     for w in "${_nv_walked[@]}"; do _nv_in "$r" "$w" && continue 2; done
     id="$(_nv_id "$r")"; case " ${_nv_seen[*]-} " in *" $id "*) continue;; esac; _nv_seen+=("$id"); _nv_walked+=("$r")
-    n=$((n + 1)); [ "$n" -gt 400 ] && _nv_refuse "$1 (symlink closure exceeded 400 directories; unverified tree)"
+    n=$((n + 1)); [ "$n" -eq 1 ] && rootr="$r"; [ "$n" -gt 400 ] && _nv_refuse "$1 (symlink closure exceeded 400 directories; unverified tree)"
     mapfile -d '' -t ls < <(timeout 60 "${_nv_nice[@]}" find -P "$r" -type l -print0 2>/dev/null; [ $? -eq 0 ] || printf 'NV-FAIL\0')
     for l in "${ls[@]}"; do
       [ "$l" = NV-FAIL ] && _nv_refuse "$1 (symlink scan failed or timed out; unverified tree)"
       t="$(_nv_rp "$l")"
-      if [ "${3:-}" = meta ] && [ ! -d "$t" ] && case "$l" in */info/*|*/hooks/*|*/config|*/description) true;; *) false;; esac; then continue; fi   # read-only file reference inside git metadata
+      if [ "${3:-}" = meta ] && [ "$r" = "$rootr" ] && [ ! -d "$t" ] && _nv_exempt "$l" "$rootr"; then continue; fi   # read-only file reference at an anchored metadata path
       _nv_hit "$t" && _nv_refuse "symlink $l below $1"; _nv_hitid "$l" && _nv_refuse "symlink $l below $1"
       [ -d "$t" ] && work+=("$t")
     done
@@ -316,41 +321,48 @@ _nv_pushdest() { # $1=label $2=repo dir [$3=v]: the destination of the plain `gi
     u="$(_nv_rp "$u")"; _nv_hit "$u" && _nv_refuse "$lbl"
     _nv_meta "$u" v; for k in "$_nv_gd" "$_nv_cd"; do [ -n "$k" ] && _nv_hit "$k" && _nv_refuse "$lbl"; done
     _nv_hitid "$_nv_gd" && _nv_refuse "$lbl"; _nv_hitid "$_nv_cd" && _nv_refuse "$lbl"
-    [ -n "$_nv_gd" ] && _nv_gitclose "$lbl" "$u" 1 v   # the push writes objects/refs/logs there: close over THAT metadata
+    [ -n "$_nv_gd" ] && { k="$_nv_pr"; _nv_pr=0; _nv_gitclose "$lbl" "$u" 1 v; _nv_pr="$k"; }   # the push writes objects/refs/logs there: close over THAT metadata (a push does not recurse into the destination's submodules)
   done
 }
 if [ "${#_nv_roots[@]}" -gt 0 ]; then
   _nv_lock="${MCPHOST_DEPLOY_LOCK_PATH:-$HOME/.cache/mcphost-deploy/redeploy.lock}"; _nv_cfg="$HOME/.config/vibeloop"
-  # relative values resolve against the directory each command runs in: check every such base (the script cwd, git -C targets, cd $SYN, cd $DEPLOY, the build checkout)
-  _nv_bases=("$(_nv_rp "$PWD")" "$(_nv_rp "$PRD_DIR")" "$(_nv_rp "$CRATE")" "$(_nv_rp "$SYN")" "$(_nv_rp "$DEPLOY")" "$(_nv_rp "$HOME/.cache/vibeloop-build/mcphost-x")")
-  _nv_exp() { local b; case "$1" in /*) printf '%s\0' "$1";; *) for b in "${_nv_bases[@]}"; do printf '%s\0' "$(_nv_rp "$b/$1")"; done;; esac; }
+  # RELATIVE PATHS: each destination is expanded only against the base directory(ies) its actual write resolves from:
+  #   cwd   script process (redirects, mkdir, git -C X, rm, mv, cat)                -> PRD_DIR CRATE MLEDGER BASELINE NOISE_FLOOR LOG CAL cfg/state/lock files
+  #   prd   cwd + PRD_DIR (also passed as pathspec to `git -C $PRD_DIR add`)        -> EVD PROXY_EVD CL
+  #   wev   cwd + $SYN (`cd $SYN && synthorg consume --out $WORK_EVD/...`)         -> WORK_EVD and its measure/proxy/noise-floor children
+  #   build cwd + the build checkout (`rm -rf $tdir` here, `cd $wt && cargo build`) -> cargo target root and vibeloop-build-*
+  #   git   cwd + every `git -C` directory (PRD_DIR CRATE SYN)                       -> GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+  _nv_bc="$(_nv_rp "$PWD")"; _nv_bp="$(_nv_rp "$PRD_DIR")"; _nv_bk="$(_nv_rp "$CRATE")"; _nv_bs="$(_nv_rp "$SYN")"; _nv_bw="$(_nv_rp "$HOME/.cache/vibeloop-build/mcphost-x")"
+  _nv_exp() { local b bs; case "$1" in cwd) bs=("$_nv_bc");; prd) bs=("$_nv_bc" "$_nv_bp");; wev) bs=("$_nv_bc" "$_nv_bs");; build) bs=("$_nv_bc" "$_nv_bw");; *) bs=("$_nv_bc" "$_nv_bp" "$_nv_bk" "$_nv_bs");; esac
+    case "$2" in /*) printf '%s\0' "$2";; *) for b in "${bs[@]}"; do printf '%s\0' "$(_nv_rp "$b/$2")"; done;; esac; }
   # exact destinations (and the directories above them): symlinked components resolved on the longest existing prefix
-  for _nv_p in "$PRD_DIR" "$PRD_DIR/vibeloop" "$PRD_DIR/evidence" "$PRD_DIR/evidence/mcp-host" "$CRATE" "$MLEDGER" "$EVD" "$EVD/LATEST" "$PROXY_EVD" \
-      "$BASELINE" "$NOISE_FLOOR" "$CL" "$LOG" "$(dirname "$LOG")" "$WORK_EVD" "$WORK_EVD/measure" "$WORK_EVD/proxy" "$WORK_EVD/noise-floor" "$DEPLOY" "$SYN" \
-      "$SYN/runs" "$SYN/runs/mcp-host-project-consume" "$CAL" "$(dirname "$CAL")" "$_nv_cfg" "$_nv_cfg/harness-verified" "$_nv_cfg/harness-probe-last" \
-      "$_nv_cfg/measure-cycle-skips" "$HOME/.cache/vibeloop" "$HOME/.cache/vibeloop/harness-probe" "$HOME/.cache/vibeloop-build" "$(cargo_target_root)" \
-      "$_nv_lock" "$(dirname "$_nv_lock")" "$ROLLED_BACK_STATE" "$(dirname "$ROLLED_BACK_STATE")"; do
-    while IFS= read -r -d '' _nv_q; do _nv_hit "$(_nv_rp "$_nv_q")" && _nv_refuse "derived write path $_nv_p"; done < <(_nv_exp "$_nv_p")
+  for _nv_p in cwd:"$PRD_DIR" cwd:"$PRD_DIR/vibeloop" cwd:"$PRD_DIR/evidence" cwd:"$PRD_DIR/evidence/mcp-host" cwd:"$CRATE" cwd:"$MLEDGER" prd:"$EVD" prd:"$EVD/LATEST" prd:"$PROXY_EVD" \
+      cwd:"$BASELINE" cwd:"$NOISE_FLOOR" prd:"$CL" cwd:"$LOG" cwd:"$(dirname "$LOG")" wev:"$WORK_EVD" wev:"$WORK_EVD/measure" wev:"$WORK_EVD/proxy" wev:"$WORK_EVD/noise-floor" cwd:"$DEPLOY" cwd:"$SYN" \
+      cwd:"$SYN/runs" cwd:"$SYN/runs/mcp-host-project-consume" cwd:"$CAL" cwd:"$(dirname "$CAL")" cwd:"$_nv_cfg" cwd:"$_nv_cfg/harness-verified" cwd:"$_nv_cfg/harness-probe-last" \
+      cwd:"$_nv_cfg/measure-cycle-skips" cwd:"$HOME/.cache/vibeloop" cwd:"$HOME/.cache/vibeloop/harness-probe" cwd:"$HOME/.cache/vibeloop-build" build:"$(cargo_target_root)" \
+      cwd:"$_nv_lock" cwd:"$(dirname "$_nv_lock")" cwd:"$ROLLED_BACK_STATE" cwd:"$(dirname "$ROLLED_BACK_STATE")"; do
+    while IFS= read -r -d '' _nv_q; do _nv_hit "$(_nv_rp "$_nv_q")" && _nv_refuse "derived write path ${_nv_p#*:}"; done < <(_nv_exp "${_nv_p%%:*}" "${_nv_p#*:}")
   done
   # does the script's plain push recurse into submodules (push.recurseSubmodules on-demand/only, or submodule.recurse)?
   _nv_meta "$PRD_DIR"; _nv_x="$(_nv_g -C "$_nv_a" config --get push.recurseSubmodules 2>/dev/null)"
   case "$_nv_x" in on-demand|only) _nv_pr=1;; "") [ "$(_nv_g -C "$_nv_a" config --type=bool --get submodule.recurse 2>/dev/null)" = true ] && _nv_pr=1;; esac
-  _nv_repo PRD_DIR "$PRD_DIR"; _nv_repo CRATE "$CRATE"; _nv_pushdest "PRD_DIR push destination" "$PRD_DIR"; _nv_trace
+  _nv_repo PRD_DIR "$PRD_DIR"; _nv_pr=0   # CRATE is only pulled/fetched, never pushed: no push policy applies to it
+  _nv_repo CRATE "$CRATE"; _nv_pushdest "PRD_DIR push destination" "$PRD_DIR"; _nv_trace
   for _nv_k in GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY; do   # write-redirecting variables: refuse only when they resolve into a vault
     [ -n "${!_nv_k:-}" ] || continue
     while IFS= read -r -d '' _nv_q; do
       _nv_hit "$(_nv_rp "$_nv_q")" && _nv_refuse "$_nv_k"; _nv_hitid "$_nv_q" && _nv_refuse "$_nv_k"
       case "$_nv_k" in GIT_DIR|GIT_COMMON_DIR|GIT_OBJECT_DIRECTORY) [ -d "$_nv_q" ] && _nv_close "$_nv_k" "$_nv_q" meta;; esac
-    done < <(_nv_exp "${!_nv_k}")
+    done < <(_nv_exp git "${!_nv_k}")
   done
   # symlink closure ONLY below trees the script writes through (not the whole work trees: reference links are fine)
-  for _nv_p in "$PRD_DIR/vibeloop" "$PRD_DIR/evidence" "$WORK_EVD" "$HOME/.cache/vibeloop/harness-probe" "$HOME/.cache/vibeloop-build"; do
-    while IFS= read -r -d '' _nv_q; do [ -e "$_nv_q" ] || [ -L "$_nv_q" ] && _nv_close "write dir $_nv_p" "$_nv_q"; done < <(_nv_exp "$_nv_p")
+  for _nv_p in cwd:"$PRD_DIR/vibeloop" prd:"$PRD_DIR/evidence" wev:"$WORK_EVD" cwd:"$HOME/.cache/vibeloop/harness-probe" cwd:"$HOME/.cache/vibeloop-build"; do
+    while IFS= read -r -d '' _nv_q; do [ -e "$_nv_q" ] || [ -L "$_nv_q" ] && _nv_close "write dir ${_nv_p#*:}" "$_nv_q"; done < <(_nv_exp "${_nv_p%%:*}" "${_nv_p#*:}")
   done
   # derived build descendants (vibeloop-build-<tag>): the glob is expanded separately inside EACH base a relative cargo root resolves against
   while IFS= read -r -d '' _nv_q; do
     for _nv_e in "$_nv_q"/vibeloop-build-*; do [ -e "$_nv_e" ] || [ -L "$_nv_e" ] && _nv_close "build dir $_nv_e" "$_nv_e"; done
-  done < <(_nv_exp "$(cargo_target_root)")
+  done < <(_nv_exp build "$(cargo_target_root)")
 fi
 mkdir -p "$WORK_EVD"
 # <<< A1296 NOTES GUARD

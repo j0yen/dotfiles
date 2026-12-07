@@ -22,6 +22,8 @@
 #    only the push destination of PRD_DIR is. The script always pushes PRD_DIR, so no skip condition exists.
 #  - symlink scan is bounded to 60s per tree and refuses an unverified tree on timeout (fail closed).
 #  - trace2 config targets cannot be neutralised with -c; probes use env GIT_TRACE2*=0, real runs keep their env.
+#  - url rewriting: verified on git 2.53 (real pushes in a scratch repo): pushInsteadOf on the original URL is final, else insteadOf on the
+#    original URL; a result is never rewritten again, so the guard models exactly one rewrite and a stage:-style chain cannot reach a vault.
 #  - trace2 targets: git reads them at startup from system+global config only (unconditional includes followed, includeIf
 #    NOT applied: no repository exists yet; repo-local config is not read) - verified on git 2.53; the guard mirrors exactly that
 #    view, so an includeIf-gated target is not a route here and is not refused (a future git that evaluates it would need a re-check).
@@ -191,6 +193,13 @@ c_subpush()  { local P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c 
   git -C "$P/sub" checkout -q -b review; git -C "$P/sub" remote set-url origin "$H/Notes"; git -C "$P/sub" config push.default current; git -C "$P/sub" config user.name t; git -C "$P/sub" config user.email t@t
   echo n > "$P/sub/n.txt"; git -C "$P/sub" add n.txt; git -C "$P/sub" commit -q -m subc; git -C "$P" add sub; git -C "$P" commit -q -m bump; XR=(refs/heads/review); }
 
+c_logsbr()   { local B="$1" P="$H/Documents/PRDs" f; git -C "$P" checkout -q -b "$B"; f="$P/.git/logs/refs/heads/$B"; mkdir -p "$H/Notes/rl"; mv "$f" "$H/Notes/rl/reflog"; ln -s "$H/Notes/rl/reflog" "$f"; XP=("$H/Notes/rl/reflog"); }  # the active branch's reflog is appended by the ledger commit
+c_logscfg()  { c_logsbr config; }
+c_logsdesc() { c_logsbr description; }
+c_logsinfo() { c_logsbr info/review; }
+c_logshooks(){ c_logsbr hooks/review; }
+c_relsyn()   { probe_ok; touch "$H/.config/vibeloop/harness-verified"; mkdir -p "$H/Notes/rs"; ln -s "$H/Notes/rs" "$H/repos/synthorg/rel-evd"; ENVARGS=(VIBELOOP_WORK_EVD="rel-evd"); XC=("$H/Notes/rs"); }  # the link sits at an ACTUAL write location (cd $SYN)
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -221,7 +230,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -317,6 +326,29 @@ setup_home oktr2eff; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.jso
 ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ -s '$H/safe-trace.json' ]" "system trace2 target in the vault overridden by a safe global target: not refused, only the safe trace is written"
 setup_home bad_tr2eff; printf '[trace2]\n\teventTarget = %s\n' "$H/safe-trace.json" > "$H/sys.cfg"; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/glob.cfg"; ENVARGS=(GIT_CONFIG_SYSTEM="$H/sys.cfg" GIT_CONFIG_GLOBAL="$H/glob.cfg"); run "$REAL"
 ok "[ $? -eq 78 ] && grep -q REFUSED '$T/err'" "the effective (global) trace2 target in the vault is refused even when the system one is safe"
+
+# --- composition of url rewrites: verified against real git (see PR body): pushInsteadOf on the ORIGINAL url wins and is final,
+# else insteadOf on the original url; the result is never rewritten again. So a chain through stage: does not reach the vault.
+for v in pi_then_io io_then_pi; do
+  for run_as in REAL MUT; do
+    setup_home "comp-$v-$run_as"; pushcfg; git -C "$H/Documents/PRDs" config branch.review.pushRemote https://example.invalid/x.git
+    if [ "$v" = pi_then_io ]; then git -C "$H/Documents/PRDs" config url.stage:.pushInsteadOf https://example.invalid/x.git; git -C "$H/Documents/PRDs" config "url.$H/Notes.insteadOf" stage:
+    else git -C "$H/Documents/PRDs" config url.stage:.insteadOf https://example.invalid/x.git; git -C "$H/Documents/PRDs" config "url.$H/Notes.pushInsteadOf" stage:; fi
+    b="$(snap "$H/Notes")"; if [ "$run_as" = REAL ]; then run "$REAL"; else run "$MUT"; fi
+    ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && ! git -C '$H/Notes' rev-parse -q --verify refs/heads/review >/dev/null" "rewrite chain $v ($run_as): git does not chain rewrites, so the push never reaches the vault and the guard does not refuse"
+  done
+done
+setup_home comp-safe; pushcfg; git init -q --bare "$H/safefinal.git"; git -C "$H/Documents/PRDs" config branch.review.pushRemote https://example.invalid/x.git
+git -C "$H/Documents/PRDs" config "url.$H/safefinal.git.pushInsteadOf" https://example.invalid/x.git; git -C "$H/Documents/PRDs" config "url.$H/Notes.insteadOf" "$H/safefinal.git"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && git -C '$H/safefinal.git' rev-parse -q --verify refs/heads/review >/dev/null && ! git -C '$H/Notes' rev-parse -q --verify refs/heads/review >/dev/null" "pushInsteadOf to a safe repo followed by an insteadOf aimed at it: the push lands in the safe repo (no chaining), vault untouched, not refused"
+
+# --- per-role push policy: CRATE is only fetched ---
+setup_home okcratesub; P="$H/Documents/PRDs"; git -C "$H/wintermute/mcphost" -c protocol.file.allow=always submodule add -q "$H/Notes" subx 2>/dev/null; git -C "$H/wintermute/mcphost" commit -q -m sub
+pushcfg; git -C "$P" config push.recurseSubmodules on-demand; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md' && grep -q '^fetch|$H/wintermute/mcphost|' '$CALLS'" "PRD push.recurseSubmodules=on-demand with a CRATE submodule cloned from the vault (fetch-only role): not refused, ledger commit made, vault untouched"
+# --- relative WORK_EVD: only the base directories its writes use ---
+setup_home okrel2; probe_ok; touch "$H/.config/vibeloop/harness-verified"; mkdir -p "$H/Notes/cr"; ln -s "$H/Notes/cr" "$H/wintermute/mcphost/rel-evd"; ENVARGS=(VIBELOOP_WORK_EVD="rel-evd"); b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ -d '$H/work/rel-evd' ] && [ -d '$H/repos/synthorg/rel-evd' ]" "relative WORK_EVD with CRATE/rel-evd merely referencing the vault (CRATE is not a base of WORK_EVD writes): not refused, vault untouched"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]
