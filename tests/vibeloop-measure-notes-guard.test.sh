@@ -25,6 +25,9 @@
 #  - local push destinations (observed on git 2.53 with real pushes): ~ and ~user are expanded for plain paths only (HOME of the process, else
 #    passwd); file://~, /~ and host:~ are not; git uses P when it is a repository (bare or with .git), else P.git, and never creates a missing
 #    one. The guard encodes exactly that; ~user for a real passwd user is not exercised (cannot point a passwd entry at a scratch vault).
+#  - recursive pushes (observed on git 2.53): a superproject pushing to a NAMED remote makes each submodule push to its remote of the same
+#    name (own pushRemote/pushDefault ignored, none = no push); with a raw URL the submodule uses its own default selection. GIT_TRACE and
+#    trace2 targets are files only when ABSOLUTE (a relative value is ignored by git). trace2 config precedence is by key existence per scope.
 #  - url rewriting: verified on git 2.53 (real pushes in a scratch repo): pushInsteadOf on the original URL is final, else insteadOf on the
 #    original URL; a result is never rewritten again, so the guard models exactly one rewrite and a stage:-style chain cannot reach a vault.
 #  - trace2 targets: git reads them at startup from system+global config only (unconditional includes followed, includeIf
@@ -212,6 +215,15 @@ c_pushshortf(){ pushcfg; ln -s "$H/Notes" "$H/short.git"; git -C "$H/Documents/P
 c_pushtilde(){ pushcfg; git -C "$H/Documents/PRDs" remote add origin '~/Notes'; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }  # git expands ~ with HOME of the push process (the scratch home)
 c_pushsymp() { pushcfg; ln -s "$H/Notes" "$H/lnk"; git -C "$H/Documents/PRDs" remote add origin "$H/lnk"; git -C "$H/Documents/PRDs" config branch.review.remote origin; XR=(refs/heads/review); }  # P itself is a symlink to the vault
 
+subsetup()   { local P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub
+  git init -q --bare "$H/safe.git"; git init -q --bare "$H/safe2.git"; git -C "$P" push -q "$H/safe.git" main; git -C "$P" checkout -q -b review; git -C "$P" config push.default current; git -C "$P" config push.recurseSubmodules on-demand
+  git -C "$P/sub" checkout -q -b review; git -C "$P/sub" config push.default current; git -C "$P/sub" config user.name t; git -C "$P/sub" config user.email t@t
+  echo n > "$P/sub/n.txt"; git -C "$P/sub" add n.txt; git -C "$P/sub" commit -q -m subc; git -C "$P" add sub; git -C "$P" commit -q -m bump; }
+# observed on git 2.53: a recursive push hands the superproject's remote NAME to the submodule (its own pushRemote/pushDefault are ignored)
+c_subpushname(){ local P="$H/Documents/PRDs"; subsetup; git -C "$P" remote add origin "$H/safe.git"; git -C "$P/sub" remote set-url origin "$H/Notes"; git -C "$P/sub" remote add other "$H/safe2.git"; git -C "$P/sub" config branch.review.pushRemote other; XR=(refs/heads/review); }
+# superproject pushes to a RAW url: the submodule uses its own default selection (pushRemote -> the vault)
+c_subpushraw(){ local P="$H/Documents/PRDs"; subsetup; git -C "$P" config branch.review.pushRemote "$H/safe.git"; git -C "$P/sub" remote set-url origin "$H/safe2.git"; git -C "$P/sub" remote add other "$H/Notes"; git -C "$P/sub" config branch.review.pushRemote other; XR=(refs/heads/review); }
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -242,7 +254,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -382,6 +394,20 @@ setup_home okorder; pushcfg; git init -q --bare "$H/pbare"; ln -s "$H/Notes" "$H
 ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/pbare' rev-parse -q --verify refs/heads/review >/dev/null" "safe repository P with an UNUSED P.git symlink to the vault: git selects P, so not refused, the push lands in P, vault untouched"
 setup_home okorder2; pushcfg; mkrepo "$H/pnb"; ln -s "$H/Notes" "$H/pnb.git"; git -C "$H/Documents/PRDs" remote add origin "$H/pnb"; git -C "$H/Documents/PRDs" config branch.review.remote origin; b="$(snap "$H/Notes")"; run "$REAL"
 ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && git -C '$H/pnb' rev-parse -q --verify refs/heads/review >/dev/null" "safe non-bare P with an unused P.git symlink to the vault: not refused, the push lands in P/.git"
+
+# --- round 11 ---
+for run_as in REAL MUT; do   # submodule lacks the superproject's remote NAME: git pushes nothing there, whatever its own pushRemote says
+  setup_home "okfsub-$run_as"; P="$H/Documents/PRDs"; subsetup; git -C "$P" remote add origin "$H/safe.git"; git -C "$P/sub" remote remove origin 2>/dev/null; git -C "$P/sub" remote add other "$H/Notes"; git -C "$P/sub" config branch.review.pushRemote other; b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ]" "recursive push, submodule without the superproject's remote name ($run_as): git pushes nothing to the vault, the guard does not refuse"; done
+for run_as in REAL MUT; do   # absolute GIT_TRACE with an unrelated PRD/<first component> symlink to the vault
+  setup_home "okabs-$run_as"; ln -sfn "$H/Notes" "$H/Documents/PRDs/$(printf %s "${T#/}" | cut -d/ -f1)"; ENVARGS=(GIT_TRACE="$T/probe-$run_as.trace"); b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ -s '$T/probe-$run_as.trace' ] && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md'" "absolute GIT_TRACE with PRD/<root component> linking to the vault ($run_as): checked once as itself, not refused, the trace lands there, ledger commit made, vault untouched"; done
+for run_as in REAL MUT; do   # relative GIT_TRACE is ignored by git (observed), not a write route
+  setup_home "okrelt-$run_as"; ENVARGS=(GIT_TRACE="../../Notes/rel.trace"); b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ ! -e '$H/Notes/rel.trace' ]" "relative GIT_TRACE ($run_as): git ignores it (no file is written anywhere in the vault), the guard does not refuse"; done
+for run_as in REAL MUT; do   # explicit empty global value overrides (disables) a system target
+  setup_home "okemp-$run_as"; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/sys.cfg"; printf '[trace2]\n\teventTarget =\n' > "$H/glob.cfg"; ENVARGS=(GIT_CONFIG_SYSTEM="$H/sys.cfg" GIT_CONFIG_GLOBAL="$H/glob.cfg"); b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ ! -e '$H/Notes/trace.json' ]" "explicitly empty global trace2.eventTarget over a vault system target ($run_as): disabled, no trace written, not refused"; done
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]

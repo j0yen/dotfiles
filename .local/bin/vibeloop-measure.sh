@@ -258,7 +258,7 @@ _nv_gitclose() { # $1=label $2=repo/work-tree dir [$3=depth] [$4=v] [$5=nosub]: 
     [[ "$sub" == 160000\ * ]] || continue; sub="${sub#*$'\t'}"; [ -e "$base/$sub/.git" ] || continue
     _nv_meta "$base/$sub" v; id="$(_nv_id "$_nv_gd")"; case " ${_nv_subseen[*]-} " in *" $id "*) continue;; esac; _nv_subseen+=("$id")
     for p in "$_nv_gd" "$_nv_cd" "$_nv_tl"; do [ -n "$p" ] && { _nv_hit "$p" && _nv_refuse "$1 submodule $sub"; _nv_hitid "$p" && _nv_refuse "$1 submodule $sub"; }; done
-    [ "$_nv_pr" = 1 ] && _nv_pushdest "$1 submodule $sub push destination" "$base/$sub" v
+    [ "$_nv_pr" = 1 ] && _nv_pushdest "$1 submodule $sub push destination" "$base/$sub" v "$_nv_prn"
     _nv_gitclose "$1 submodule $sub" "$base/$sub" $((depth + 1)) v
   done < <($gx -C "$base" ls-files -s -z 2>/dev/null)
 }
@@ -271,7 +271,9 @@ _nv_repo() { # $1=label $2=path: git dir/common dir/work tree must not be, or li
 _nv_tv() { # $1=label $2=trace target value: a trace file the real operation would write must not be in a vault
   local v="$2" c; case "$v" in ""|0|1|2|3|4|5|6|7|8|9|true|false|yes|no|on|off) return;; esac
   v="${v#af_unix:}"; v="${v#stream:}"; v="${v#dgram:}"
-  for c in "$v" "$PRD_DIR/$v" "$CRATE/$v"; do _nv_hit "$(_nv_rp "$c")" && _nv_refuse "$1 trace target"; done
+  # git treats only an ABSOLUTE value as a file/socket path (a relative one is ignored with a warning: observed on git 2.53), and it is
+  # checked once, as itself (never joined with a repository directory)
+  case "$v" in /*) _nv_hit "$(_nv_rp "$v")" && _nv_refuse "$1 trace target";; esac
 }
 _nv_trace() { # GIT_TRACE* env values, and the EFFECTIVE trace2 targets git reads at startup: system + global config (global wins,
   # unconditional includes followed, includeIf conditions evaluated WITHOUT a repository, as at trace2 start; verified on git 2.53)
@@ -280,8 +282,9 @@ _nv_trace() { # GIT_TRACE* env values, and the EFFECTIVE trace2 targets git read
   for kv in GIT_TRACE2:trace2.normalTarget GIT_TRACE2_EVENT:trace2.eventTarget GIT_TRACE2_PERF:trace2.perfTarget; do
     ov="${kv%%:*}"; key="${kv#*:}"
     [ -n "${!ov:-}" ] && continue   # a non-empty env var takes precedence over any config target (its own value was checked above)
-    v="$(_nv_g -C / config --global --includes --get "$key" 2>/dev/null)"; [ -n "$v" ] || v="$(_nv_g -C / config --system --includes --get "$key" 2>/dev/null)"
-    [ -n "$v" ] && _nv_tv "trace2 config $key" "$v"
+    # by key EXISTENCE per scope: an explicitly empty global value overrides (disables) a system target; global replaces system
+    if v="$(_nv_g -C / config --global --includes --get "$key" 2>/dev/null)"; then :; elif v="$(_nv_g -C / config --system --includes --get "$key" 2>/dev/null)"; then :; else continue; fi
+    _nv_tv "trace2 config $key" "$v"
   done
 }
 _nv_rewrite() { # $1=repo dir $2=raw url -> url after git's own rewriting for a push: pushInsteadOf (longest prefix), else insteadOf
@@ -297,7 +300,11 @@ _nv_rewrite() { # $1=repo dir $2=raw url -> url after git's own rewriting for a 
   done
   printf '%s' "$u"
 }
-_nv_pushdest() { # $1=label $2=repo dir [$3=v]: the destination of the plain `git push` of that repo (fetch/pull sources only read)
+_nv_prn=''
+_nv_pushdest() { # $1=label $2=repo dir [$3=v] [$4=forced remote name]: the destination of the plain `git push` of that repo (fetch/pull sources only read).
+  # $4 is the recursive-submodule case (observed on git 2.53): when the superproject pushes to a NAMED remote, `--recurse-submodules` pushes the
+  # submodule to the remote of the SAME NAME in the submodule (its own pushRemote/pushDefault are ignored; no such remote = no push); when the
+  # superproject pushes to a raw URL the submodule uses its own default selection.
   local lbl="$1" d top br r u us=() rs=() k; _nv_gx=_nv_g; [ "${3:-}" = v ] && _nv_gx=_nv_gv
   _nv_meta "$2" ${3:-}; d="$_nv_a"; top="$_nv_tl"; [ -n "$top" ] || return 0
   br="$($_nv_gx -C "$d" symbolic-ref -q --short HEAD 2>/dev/null)"
@@ -305,11 +312,14 @@ _nv_pushdest() { # $1=label $2=repo dir [$3=v]: the destination of the plain `gi
   [ -n "$r" ] || r="$($_nv_gx -C "$d" config --get remote.pushDefault 2>/dev/null)"
   [ -n "$r" ] || { [ -n "$br" ] && r="$($_nv_gx -C "$d" config --get "branch.$br.remote" 2>/dev/null)"; }
   mapfile -t rs < <($_nv_gx -C "$d" remote 2>/dev/null)
+  [ -n "${4:-}" ] && r="$4"
   if [ -z "$r" ]; then
     for k in "${rs[@]}"; do [ "$k" = origin ] && r=origin; done
     [ -n "$r" ] || { [ "${#rs[@]}" -eq 1 ] && r="${rs[0]}"; }; [ -n "$r" ] || r=origin
   fi
   r_is_name=0; for k in "${rs[@]}"; do [ "$k" = "$r" ] && r_is_name=1; done
+  [ -z "${3:-}" ] && { _nv_prn=''; [ "$r_is_name" = 1 ] && _nv_prn="$r"; }   # the top-level PRD push decides the name passed down to submodules
+  [ -n "${4:-}" ] && [ "$r_is_name" != 1 ] && return 0                       # forced name absent in the submodule: git pushes nothing there
   if [ "$r_is_name" = 1 ]; then mapfile -t us < <($_nv_gx -C "$d" remote get-url --push --all "$r" 2>/dev/null)
   else us=("$(_nv_rewrite "$d" "$r")"); fi
   for u in "${us[@]}"; do
@@ -356,8 +366,9 @@ if [ "${#_nv_roots[@]}" -gt 0 ]; then
   # does the script's plain push recurse into submodules (push.recurseSubmodules on-demand/only, or submodule.recurse)?
   _nv_meta "$PRD_DIR"; _nv_x="$(_nv_g -C "$_nv_a" config --get push.recurseSubmodules 2>/dev/null)"
   case "$_nv_x" in on-demand|only) _nv_pr=1;; "") [ "$(_nv_g -C "$_nv_a" config --type=bool --get submodule.recurse 2>/dev/null)" = true ] && _nv_pr=1;; esac
+  _nv_pushdest "PRD_DIR push destination" "$PRD_DIR"   # first: it records the remote NAME a recursive push hands to the submodules
   _nv_repo PRD_DIR "$PRD_DIR"; _nv_pr=0   # CRATE is only pulled/fetched, never pushed: no push policy applies to it
-  _nv_repo CRATE "$CRATE"; _nv_pushdest "PRD_DIR push destination" "$PRD_DIR"; _nv_trace
+  _nv_repo CRATE "$CRATE"; _nv_trace
   for _nv_k in GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY; do   # write-redirecting variables: refuse only when they resolve into a vault
     [ -n "${!_nv_k:-}" ] || continue
     while IFS= read -r -d '' _nv_q; do
