@@ -248,7 +248,7 @@ _nv_exempt() { # $1=symlink path $2=git-dir root (resolved): a read-only file re
     [ -n "$found" ] || return 1
     base="$base/modules/$found"; rel="$rest"
   done
-  case "$rel" in description|info/exclude|info/attributes|hooks/?*) case "$rel" in hooks/*/*) return 1;; esac; return 0;; esac; return 1
+  case "$rel" in description|info/exclude|info/attributes|info/sparse-checkout|objects/info/alternates|hooks/?*) case "$rel" in hooks/*/*) return 1;; esac; return 0;; esac; return 1
 }
 _nv_close() { # $1=label $2=dir [$3=meta]: symlink CLOSURE. Scan the dir for symlinks (any depth); each must not resolve into a vault, and
   # each directory symlink is itself followed (visited set on dev:inode, 400-dir bound). Any scan error/timeout/bound refuses.
@@ -318,7 +318,9 @@ _nv_trace() { # GIT_TRACE* env values, and the EFFECTIVE trace2 targets git read
     ov="${kv%%:*}"; key="${kv#*:}"
     [ -n "${!ov:-}" ] && continue   # a non-empty env var takes precedence over any config target (its own value was checked above)
     # by key EXISTENCE per scope: an explicitly empty global value overrides (disables) a system target; global replaces system
-    if v="$(_nv_g -C / config --global --includes --get "$key" 2>/dev/null)"; then :; elif v="$(_nv_g -C / config --system --includes --get "$key" 2>/dev/null)"; then :; else continue; fi
+    # _nv_gv: NO repository context (GIT_DIR/GIT_WORK_TREE dropped, cwd /): git starts trace2 before repository setup, so a gitdir:/onbranch:/hasconfig:
+    # includeIf never matches there even when GIT_DIR names a repository (verified on git 2.53: a matching global includeIf target is not written)
+    if v="$(_nv_gv -C / config --global --includes --get "$key" 2>/dev/null)"; then :; elif v="$(_nv_gv -C / config --system --includes --get "$key" 2>/dev/null)"; then :; else continue; fi
     _nv_tv "trace2 config $key" "$v"
   done
 }

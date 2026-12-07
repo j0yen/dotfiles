@@ -276,6 +276,14 @@ c_extgit()   { local P="$H/Documents/PRDs"; rm -rf -- "${H:?}/Notes"; mkdir -p "
 c_relprd()   { ENVARGS=(DREAM_PRD_DIR="../Notes"); XP=("$H/Notes/vibeloop/measure-ledger.md"); }   # relative PRD_DIR that is the vault from the script cwd
 c_pdupmatch(){ pdbase; git -C "$H/Documents/PRDs" config push.default upstream; git -C "$H/Documents/PRDs" config branch.review.remote origin; git -C "$H/Documents/PRDs" config branch.review.merge refs/heads/review; XR=(refs/heads/review); }   # upstream mode, push remote IS the upstream remote: the push writes
 
+
+# --- round 18 ---
+c_trace2gd() { printf '[trace2]\n\tperfTarget = %s\n' "$H/Notes/perf2.txt" > "$H/inc.cfg"; printf '[include]\n\tpath = %s\n' "$H/inc.cfg" > "$H/.gitconfig"; ENVARGS=(GIT_DIR="$H/Documents/PRDs/.git"); XP=("$H/Notes/perf2.txt"); }   # unconditional include with a safe GIT_DIR: still a vault trace write
+c_mdnear()   { local P="$H/Documents/PRDs"; : > "$H/Notes/nm-file"; mkdir -p "$P/.git/objects/info"; ln -s "$H/Notes/nm-file" "$P/.git/objects/info/commit-graph"; GO=1; }   # NOT in the observed never-written set (fetch/gc write it)
+c_mdnear2()  { local P="$H/Documents/PRDs"; : > "$H/Notes/nm-file"; mkdir -p "$P/.git/info"; ln -s "$H/Notes/nm-file" "$P/.git/info/refs"; GO=1; }
+c_mdnear3()  { local P="$H/Documents/PRDs"; mkdir -p "$H/Notes/spdir" "$P/.git/info"; ln -s "$H/Notes/spdir" "$P/.git/info/sparse-checkout"; GO=1; }   # a DIRECTORY link at an exempt name is not a read-only file reference
+c_mdnear4()  { local P="$H/Documents/PRDs"; : > "$H/Notes/nm-file"; mkdir -p "$P/.git/refs/info"; ln -s "$H/Notes/nm-file" "$P/.git/refs/info/sparse-checkout"; GO=1; }   # right basename, wrong anchored path
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -307,7 +315,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg btrslash logsfile pdauto2 pdmirror extgit relprd pdupmatch notesalias ancdir gitempty gitbadhead cachex cachey tagsym nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg btrslash logsfile pdauto2 pdmirror trace2gd mdnear mdnear2 mdnear3 mdnear4 extgit relprd pdupmatch notesalias ancdir gitempty gitbadhead cachex cachey tagsym nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -534,6 +542,19 @@ for run_as in REAL MUT; do setup_home "okpspec-$run_as"; ln -s "$H/Notes" "$H/Do
   ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md'" "relative PRD_DIR whose extra PRD_DIR-relative expansion hits a vault link ($run_as): not refused, ledger commit made, vault untouched"; done
 P='$H/Documents/PRDs'   # the loops above reassigned P to a concrete path
 pdsucc "upstream mode, upstream remote is safe, push remote (pushRemote) is the vault: git refuses the mismatch" "git init -q --bare \$H/safe-up.git" "git -C $P remote add safe \$H/safe-up.git" "git -C $P config push.default upstream" "git -C $P config branch.review.remote safe" "git -C $P config branch.review.merge refs/heads/review" "git -C $P config branch.review.pushRemote origin"
+
+# --- round 18 ---
+# exemption classes from the observed never-written set (strace of pull/fetch/add/commit/push/worktree add/checkout): info/sparse-checkout, objects/info/alternates
+for run_as in REAL MUT; do setup_home "oksparse-$run_as"; P="$H/Documents/PRDs"; printf '/*\n' > "$H/Notes/sparse-patterns"; mkdir -p "$P/.git/info"; ln -s "$H/Notes/sparse-patterns" "$P/.git/info/sparse-checkout"; git -C "$P" config core.sparseCheckout true
+  b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" ".git/info/sparse-checkout -> a read-only vault patterns file ($run_as): not refused, ledger commit made, vault untouched"; done
+for run_as in REAL MUT; do setup_home "okalt-$run_as"; P="$H/Documents/PRDs"; : > "$H/Notes/alt-empty"; mkdir -p "$P/.git/objects/info"; ln -s "$H/Notes/alt-empty" "$P/.git/objects/info/alternates"
+  b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" ".git/objects/info/alternates -> an empty read-only vault file ($run_as): not refused, ledger commit made, vault untouched"; done
+# trace2 probe has no repository context: safe GIT_DIR + a matching global includeIf gitdir: with a vault target is NOT a write route (git starts trace2 before repository setup)
+for run_as in REAL MUT; do setup_home "oktrgd-$run_as"; printf '[trace2]\n\teventTarget = %s\n' "$H/Notes/trace.json" > "$H/inc2.cfg"; printf '[includeIf "gitdir:%s/Documents/PRDs/.git"]\n\tpath = %s\n[includeIf "onbranch:main"]\n\tpath = %s\n' "$H" "$H/inc2.cfg" "$H/inc2.cfg" > "$H/.gitconfig"; ENVARGS=(GIT_DIR="$H/Documents/PRDs/.git")
+  b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
+  ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ ! -e '$H/Notes/trace.json' ] && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md'" "safe GIT_DIR + global includeIf gitdir:/onbranch: aiming trace2 at the vault ($run_as): git does not apply it at trace2 start, not refused, no trace file, ledger commit made"; done
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]
