@@ -46,21 +46,26 @@ import sys
 import time
 
 HOME = os.path.expanduser("~")
-# the account's home; $HOME can be a scratch dir inside a unit. Test seam: DIRECTOR_LIVE_HOME_FOR_TEST lets a hermetic runner (throwaway HOME, no passwd home
-# it can write) name its fixture home as the live home. It is honoured ONLY when the explicit marker DIRECTOR_TEST_MODE=1 (never set by a unit) is present AND the
-# value is this process's own $HOME; any other use refuses (fail closed, exit 78), so the seam can never move the live-home/isolation root away from the account home.
-def _live_home():
-    pw = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+# the account's home; $HOME can be a scratch dir inside a unit. PW_HOME is ALWAYS the real passwd home: the forbidden live paths and the unit's sandbox mount
+# boundary derive from it in every case. Test seam (additive, never a redirect): DIRECTOR_LIVE_HOME_FOR_TEST may only name where the scratch root lives, and only
+# when ALL hold: DIRECTOR_TEST_MODE=1; the passwd home is not writable by this process (a read-only hermetic runner, where there is no live home to protect and no
+# scratch could exist under it); the value is this process's own $HOME; and it lies under the runner scratch (the parent of $TMPDIR, never / /tmp /var/tmp).
+# In any other environment the variable is ignored, so a production account (writable passwd home) is unaffected whatever the environment says.
+PW_HOME = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _seam_home():
     seam = os.environ.get("DIRECTOR_LIVE_HOME_FOR_TEST")
-    if not seam:
-        return pw
-    if os.environ.get("DIRECTOR_TEST_MODE") != "1" or os.path.realpath(seam) != os.path.realpath(os.path.expanduser("~")):
-        print("director-event-consumer: isolation launch refused: DIRECTOR_LIVE_HOME_FOR_TEST needs DIRECTOR_TEST_MODE=1 and must equal $HOME", file=sys.stderr)
-        sys.exit(78)
-    return os.path.realpath(seam)
+    tmp = os.environ.get("TMPDIR")
+    if not seam or not tmp or os.environ.get("DIRECTOR_TEST_MODE") != "1" or os.access(PW_HOME, os.W_OK):
+        return None
+    s, runner = os.path.realpath(seam), os.path.dirname(os.path.realpath(tmp))
+    if s != os.path.realpath(os.path.expanduser("~")) or runner in ("/", "/tmp", "/var/tmp") or not (s + "/").startswith(runner.rstrip("/") + "/"):
+        return None
+    return s
 
 
-PW_HOME = _live_home()
+SEAM_HOME = _seam_home()
 STATE = os.environ.get("DIRECTOR_STATE") or os.path.join(HOME, ".local/state/director-consumer")
 EVENTS_LOG = os.environ.get("DIRECTOR_EVENTS_LOG") or os.path.join(HOME, ".cache/fleet-dash/hermes-events.log")
 HOLD_GATE = os.environ.get("HOLD_GATE") or os.path.join(HOME, ".local/bin/hold-gate.sh")
@@ -405,7 +410,8 @@ def forbidden_paths(live_home=None):
 
 
 def scratch_root(live_home=None):
-    return _real(os.path.join(live_home or live_homes()[0], SCRATCH_REL))
+    """Where launchers and worker dirs must live. Always under the real passwd home, except under the read-only-runner seam (SEAM_HOME, see top); the protections (forbidden_paths, sandbox_props) never use it."""
+    return _real(os.path.join(live_home or SEAM_HOME or live_homes()[0], SCRATCH_REL))
 
 
 def check_child_dirs(env, live_home=None):

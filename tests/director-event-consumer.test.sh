@@ -460,17 +460,43 @@ export PATH="$T/fakebin:$PATH"; echo active > "$STUB/sysstate"; run recover; tou
 chk "U systemctl bus error: incident row carries the scrubbed probe stderr" 'incq "len(r)==1 and \"Failed to connect to bus\" in r[0][\"stderr\"] and \"systemctl\" in r[0][\"command\"]"'
 PATH="${PATH#$T/fakebin:}"
 
-# DIRECTOR_LIVE_HOME_FOR_TEST controls (R1): the seam must never move the live-home/isolation root in production-like env
-pwhome() { env -u DIRECTOR_TEST_MODE -u DIRECTOR_LIVE_HOME_FOR_TEST "$@" python3 -I -c 'import importlib.machinery as m,importlib.util as u,sys;l=m.SourceFileLoader("dec",sys.argv[1]);s=u.spec_from_loader("dec",l);x=u.module_from_spec(s);l.exec_module(x);print(x.PW_HOME)' "$C" 2>"$T/pw.err"; }
-real_pw="$(python3 -I -c 'import os,pwd;print(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))')"
-chk "V1 unset seam: PW_HOME is the passwd home" '[ "$(pwhome HOME="$HOME")" = "$real_pw" ]'
-out="$(pwhome HOME="$HOME" DIRECTOR_LIVE_HOME_FOR_TEST=/home/other)"; rc=$?
-chk "V2 known-bad: production-like env (no marker) with the seam at /home/other is refused (78), PW_HOME not moved" '[ "$rc" = 78 ] && [ -z "$out" ] && grep -q "isolation launch refused" "$T/pw.err"'
-out="$(pwhome HOME="$HOME" DIRECTOR_LIVE_HOME_FOR_TEST="$HOME")"; rc=$?
-chk "V3 known-bad: the seam equal to \$HOME but without DIRECTOR_TEST_MODE is refused" '[ "$rc" = 78 ] && [ -z "$out" ]'
-out="$(pwhome HOME="$HOME" DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST=/home/other)"; rc=$?
-chk "V4 known-bad: marker set but the seam names a non-HOME path is refused" '[ "$rc" = 78 ] && [ -z "$out" ]'
-out="$(pwhome HOME="$HOME" DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST="$HOME")"; rc=$?
-chk "V5 marker + seam == \$HOME is honoured (PW_HOME = realpath HOME)" '[ "$rc" = 0 ] && [ "$out" = "$(realpath "$HOME")" ]'
+# DIRECTOR_LIVE_HOME_FOR_TEST controls (round 3): the seam is ADDITIVE (only where the scratch root lives) and never moves the protections off the real passwd home.
+# Each scenario loads the consumer with a simulated passwd home (writable W or read-only R) and prints PW_HOME / forbidden_paths / scratch_root / sandbox_props / check_overrides.
+cat > "$T/seamprobe.py" <<'PY'
+import importlib.machinery as m, importlib.util as u, json, os, pwd, sys
+pw = sys.argv[2]
+class E: pass
+def fake(uid):
+    e = E(); e.pw_dir = pw; return e
+pwd.getpwuid = fake
+l = m.SourceFileLoader("dec", sys.argv[1]); sp = u.spec_from_loader("dec", l); x = u.module_from_spec(sp); l.exec_module(x)
+v = {"DIRECTOR_ISOLATION": "1", "DIRECTOR_SCRATCH": os.path.join(x.scratch_root(), "u"), "DIRECTOR_STATE": os.path.join(x.scratch_root(), "u", "st"), "HOME": os.path.join(x.scratch_root(), "u", "h")}
+print(json.dumps({"pw": x.PW_HOME, "forbidden": x.forbidden_paths(), "root": x.scratch_root(), "props": x.sandbox_props(v), "bad": x.check_overrides(), "seam": x.SEAM_HOME}, sort_keys=True))
+PY
+sd="$T/seam"; mkdir -p "$sd/W" "$sd/R" "$sd/F/home/.cache/director-scratch/ok" "$sd/F/tmp" "$sd/G/tmp" "$sd/other"; chmod 555 "$sd/R"
+printf '#!/bin/sh\nexit 0\n' > "$sd/F/home/outside.sh"; printf '#!/bin/sh\nexit 0\n' > "$sd/F/home/.cache/director-scratch/ok/in.sh"; chmod 755 "$sd/F/home" "$sd/F/home/.cache/director-scratch/ok" "$sd/F/home/outside.sh" "$sd/F/home/.cache/director-scratch/ok/in.sh"
+sp() { local pw=$1; shift; env -i PATH="$PATH" "$@" python3 -I "$T/seamprobe.py" "$C" "$pw" 2>"$T/sp.err"; }
+SEAMV="HOME=$sd/F/home TMPDIR=$sd/F/tmp DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST=$sd/F/home"
+unsetv="$(sp "$sd/W" HOME="$sd/F/home" TMPDIR="$sd/F/tmp")"
+chk "V1 (a) writable passwd home + HOME=fixture + MODE=1 + seam set: ignored, PW_HOME/forbidden/scratch/props/check_overrides identical to unset" '[ -n "$unsetv" ] && [ "$(sp "$sd/W" $SEAMV)" = "$unsetv" ]'
+unsetR="$(sp "$sd/R" HOME="$sd/F/home" TMPDIR="$sd/F/tmp")"
+seamR="$(sp "$sd/R" $SEAMV)"
+chk "V2 read-only passwd home + all four conditions: seam active (scratch root under the fixture HOME) and PW_HOME unchanged" 'python3 -I -c "import json,sys,os;a=json.loads(sys.argv[1]);b=json.loads(sys.argv[2]);r=os.path.realpath(sys.argv[3]);assert a[\"seam\"]==None and b[\"seam\"]==os.path.realpath(sys.argv[4]);assert a[\"pw\"]==b[\"pw\"]==r and b[\"root\"]==os.path.join(os.path.realpath(sys.argv[4]),\".cache/director-scratch\")" "$unsetR" "$seamR" "$sd/R" "$sd/F/home"'
+chk "V3 (b) the real passwd home and its credential dirs stay in forbidden_paths, and the sandbox masks it, with the seam active and inactive" 'python3 -I -c "import json,sys,os;r=os.path.realpath(sys.argv[3]);f=os.path.realpath(sys.argv[4])
+for j in (sys.argv[1],sys.argv[2]):
+    d=json.loads(j);assert r in d[\"forbidden\"] and os.path.join(r,\".ssh\") in d[\"forbidden\"] and os.path.join(r,\".config\") in d[\"forbidden\"]
+    assert any(p.startswith(\"TemporaryFileSystem=\"+r+\":\") for p in d[\"props\"]) and f not in d[\"forbidden\"]" "$unsetR" "$seamR" "$sd/R" "$sd/F/home"'
+inert() {  # inert <label> <baseline vars> <seam vars>: with the seam variables set the output must equal the same environment without them
+  local lbl=$1 base=$2 vars=$3
+  chk "V4 known-bad ($lbl): seam inert, output identical to unset" '[ -n "$(sp "$sd/R" $base)" ] && [ "$(sp "$sd/R" $vars)" = "$(sp "$sd/R" $base)" ]'
+}
+F=$sd/F
+inert "no marker" "HOME=$F/home TMPDIR=$F/tmp" "HOME=$F/home TMPDIR=$F/tmp DIRECTOR_LIVE_HOME_FOR_TEST=$F/home"
+inert "seam != HOME" "HOME=$F/home TMPDIR=$F/tmp" "HOME=$F/home TMPDIR=$F/tmp DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST=$sd/other"
+inert "TMPDIR=/tmp" "HOME=$F/home TMPDIR=/tmp" "HOME=$F/home TMPDIR=/tmp DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST=$F/home"
+inert "HOME outside the runner scratch" "HOME=$F/home TMPDIR=$sd/G/tmp" "HOME=$F/home TMPDIR=$sd/G/tmp DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST=$F/home"
+inert "no TMPDIR" "HOME=$F/home" "HOME=$F/home DIRECTOR_TEST_MODE=1 DIRECTOR_LIVE_HOME_FOR_TEST=$F/home"
+chk "V5 (c) a launcher outside the authorized scratch is refused with the seam active; one under it is not flagged" 'python3 -I -c "import json,sys;d=json.loads(sys.argv[1]);assert d[\"bad\"]==[]" "$(sp "$sd/R" $SEAMV DIRECTOR_ISOLATION=1 DIRECTOR_LAUNCH_CMD="$sd/F/home/.cache/director-scratch/ok/in.sh")" && python3 -I -c "import json,sys;d=json.loads(sys.argv[1]);assert d[\"bad\"]==[\"DIRECTOR_LAUNCH_CMD\"],d" "$(sp "$sd/R" $SEAMV DIRECTOR_ISOLATION=1 DIRECTOR_LAUNCH_CMD="$sd/F/home/outside.sh")"'
+chk "V6 (c) the same outside launcher is refused when the seam is inert (writable passwd home)" 'python3 -I -c "import json,sys;d=json.loads(sys.argv[1]);assert d[\"bad\"]==[\"DIRECTOR_LAUNCH_CMD\"],d" "$(sp "$sd/W" $SEAMV DIRECTOR_ISOLATION=1 DIRECTOR_LAUNCH_CMD="$sd/F/home/.cache/director-scratch/ok/in.sh")"'
 
 [ "$fails" -eq 0 ] && echo "ALL PASS" || { echo "FAILURES: $fails"; exit 1; }

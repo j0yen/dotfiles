@@ -28,22 +28,27 @@
 set -u
 usage() { echo "usage: r7-cargo-slot.sh [--cap-gb N] [--wait-s S] -- cargo <args> | --selftest | --check | --run-confined [--rw PATH]... -- <exe> [args...]  (--run-confined = userns-capable run, no bwrap)" >&2; }
 CONFINED=0; for a in "$@"; do [ "$a" = -- ] && break; [ "$a" = --run-confined ] && CONFINED=1; done   # the confined mode uses neither the bwrap lib nor the placement lib
-# usage errors in the script's OWN options are answered before any host library is sourced, so exit 2 holds on a host without the lib (the lib is host-installed, not in this repo).
-# Scans exactly the options the real parser below accepts, in order, and stops at `--` or the first token that is not one of them; the --__inner re-entry and everything forwarded to cargo / the exe are never read.
+# The ORIGINAL argument parser (unchanged, byte-for-byte diagnostics) runs BEFORE any host library is sourced, so every usage error exits 2 on a host without the lib too.
+# Positional parameters are saved and restored around the lib sourcing so the libs and the code after them see exactly what they saw before this move; --__inner never parsed here.
 if [ "${1:-}" != --__inner ]; then
-  _rw=0; _cf=0; _a=("$@")
-  while [ ${#_a[@]} -gt 0 ]; do case "${_a[0]}" in
-    --run-confined) _cf=1; _a=("${_a[@]:1}");;
-    --rw) [ ${#_a[@]} -ge 2 ] || break; _rw=1; _a=("${_a[@]:2}");;      # bare --rw: left to the real parser ("needs a PATH")
-    --cap-gb|--wait-s) [ ${#_a[@]} -ge 2 ] || break; _a=("${_a[@]:2}");;
-    --check|--selftest) _a=("${_a[@]:1}");;
-    *) break;; esac; done
-  [ "$_rw" = 0 ] || [ "$_cf" = 1 ] || { echo "r7-cargo-slot: --rw is only valid with --run-confined" >&2; usage; exit 2; }
-  unset _rw _cf _a
+_ORIG=("$@")
+CFG=${R7_SLOT_CONFIG:-/home/jsy/.config/wm-build/config.toml}
+WM=${R7_SLOT_WMBUILD:-/home/jsy/.cargo/bin/wm-build}
+CAP=""; WAIT_S=480; MODE=run; DD=0; RWX=(); RUNN=0
+while [ $# -gt 0 ]; do case "$1" in
+  --run-confined) MODE=confined; shift;;
+  --rw) [ $# -ge 2 ] || { echo "r7-cargo-slot: --rw needs a PATH" >&2; usage; exit 2; }; RWX+=("$2"); shift 2;;
+  --cap-gb) CAP=$2; shift 2;; --wait-s) WAIT_S=$2; shift 2;; --check) MODE=check; shift;; --selftest) MODE=selftest; shift;;
+  --) DD=1; shift; break;; *) echo "r7-cargo-slot: unknown flag $1" >&2; exit 2;; esac; done
+[ "$MODE" = confined ] || [ ${#RWX[@]} -eq 0 ] || { echo "r7-cargo-slot: --rw is only valid with --run-confined" >&2; usage; exit 2; }
+[ "$MODE" != confined ] || { [ "$DD" = 1 ] && [ $# -gt 0 ]; } || { echo "r7-cargo-slot: --run-confined needs -- <exe> [args...]" >&2; usage; exit 2; }
+_REST=("$@")
+set -- "${_ORIG[@]}"
 fi
 LIB=/home/jsy/.local/lib/hand-sandbox.sh; [ "$CONFINED" = 1 ] || . "$LIB" || { echo "r7-cargo-slot: sandbox lib missing ($LIB); refusing" >&2; exit 77; }
 PLACE=$(dirname "$(readlink -f "$0")")/../lib/r7-cargo-place.sh; [ -r "$PLACE" ] || PLACE=/home/jsy/.local/lib/r7-cargo-place.sh   # A681 root-device guard (shared with the cargo shim)
 [ "$CONFINED" = 1 ] || . "$PLACE" || { echo "r7-cargo-slot: placement lib missing ($PLACE); refusing" >&2; exit 77; }
+[ "${1:-}" = --__inner ] || set -- "${_REST[@]}"
 LOGD=/home/jsy/.local/state/r7-cargo-slot; mkdir -p "$LOGD"; LOG=$LOGD/slot.log
 REAL_CARGO=${R7_SLOT_REAL_CARGO:-/home/jsy/.cargo}
 export RUSTUP_HOME=${RUSTUP_HOME:-/home/jsy/.rustup}
@@ -61,16 +66,6 @@ if [ "${1:-}" = --__inner ]; then  # runs inside the acquired slot + scope; env 
   RW=("$R7I_TOP" "$R7I_TGT" "$R7I_CH" "$R7I_SCR"); [ -n "${R7I_JOBHOME:-}" ] && RW+=("$R7I_JOBHOME")
   sandbox_exec --tmpfs-gb "${R7_SLOT_TMPFS_GB:-2}" "${RW[@]}" -- env CARGO_HOME="$R7I_CH" CARGO_TARGET_DIR="$R7I_TGT" SLOT_RESULTS_DIR="$R7I_SCR" "$@"; exit $?   # not exec: sandbox_exec is a lib FUNCTION (exec: not found rc 127, #373 verifier 14:02 10-21)
 fi
-CFG=${R7_SLOT_CONFIG:-/home/jsy/.config/wm-build/config.toml}
-WM=${R7_SLOT_WMBUILD:-/home/jsy/.cargo/bin/wm-build}
-CAP=""; WAIT_S=480; MODE=run; DD=0; RWX=(); RUNN=0
-while [ $# -gt 0 ]; do case "$1" in
-  --run-confined) MODE=confined; shift;;
-  --rw) [ $# -ge 2 ] || { echo "r7-cargo-slot: --rw needs a PATH" >&2; usage; exit 2; }; RWX+=("$2"); shift 2;;
-  --cap-gb) CAP=$2; shift 2;; --wait-s) WAIT_S=$2; shift 2;; --check) MODE=check; shift;; --selftest) MODE=selftest; shift;;
-  --) DD=1; shift; break;; *) echo "r7-cargo-slot: unknown flag $1" >&2; exit 2;; esac; done
-[ "$MODE" = confined ] || [ ${#RWX[@]} -eq 0 ] || { echo "r7-cargo-slot: --rw is only valid with --run-confined" >&2; usage; exit 2; }
-[ "$MODE" != confined ] || { [ "$DD" = 1 ] && [ $# -gt 0 ]; } || { echo "r7-cargo-slot: --run-confined needs -- <exe> [args...]" >&2; usage; exit 2; }
 TOP=$(realpath -e "$(git rev-parse --show-toplevel 2>/dev/null || pwd)") || exit 77
 CLS=inner; PFX=""; case "$(basename "$TOP")" in wm-build*) CLS=hand;; mcphost*) PFX=mcphost-;; synthorg*) PFX=synthorg-;; esac
 # A566 (r7 11-02): a clone whose dir name matches none of the above is classed by its origin URL, then its Cargo.toml package name, so a renamed wm-build clone stays class hand.

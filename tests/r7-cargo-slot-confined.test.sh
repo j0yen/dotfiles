@@ -19,15 +19,30 @@ case $st in
     [ $rc = 0 ] && ! grep -q '^FAIL confined' <<<"$out" && echo "PASS --selftest" || { echo "FAIL --selftest rc=$rc"; fail=1; };;
   *) echo "SKIP --selftest: no user manager reachable (is-system-running=${st:-none})";;
 esac
-# early own-option scan (R3): extracted and run in isolation (no host lib, never the real slot), so forwarded cargo/exe arguments are provably not read
-scan="$(sed -n '/^if \[ "\${1:-}" != --__inner \]; then$/,/^fi$/p' "$s")"
-[ -n "$scan" ] || { echo "FAIL early scan block not found"; fail=1; }
-runscan() { bash -c 'usage() { echo "usage"; }; set -u; f() { '"$scan"'; echo SCAN-PASSED; }; f "$@"' _ "$@" 2>&1; }
-out="$(runscan --rw /tmp -- cargo)"; rc=$?
-[ $rc = 2 ] && [[ "$out" == *"--rw is only valid with --run-confined"* ]] && echo "PASS known-bad: --rw alone exits 2 with the diagnostic" || { echo "FAIL --rw alone: rc=$rc out=$out"; fail=1; }
-out="$(runscan --rw)"; [[ "$out" == *SCAN-PASSED* ]] && echo "PASS bare --rw is left to the real parser (diagnostic parity)" || { echo "FAIL bare --rw intercepted: $out"; fail=1; }
-out="$(runscan --run-confined --rw /tmp -- /bin/true)"; [[ "$out" == *SCAN-PASSED* ]] && echo "PASS --run-confined --rw PATH passes the scan" || { echo "FAIL confined --rw: $out"; fail=1; }
-out="$(runscan --cap-gb 5 -- cargo custom --rw /work)"; [[ "$out" == *SCAN-PASSED* ]] && echo "PASS forwarded --rw after -- is not read" || { echo "FAIL forwarded --rw after --: $out"; fail=1; }
-out="$(runscan --__inner cargo custom --rw /work)"; [[ "$out" == *SCAN-PASSED* ]] && echo "PASS --__inner re-entry forwards --rw untouched" || { echo "FAIL --__inner forwarded --rw: $out"; fail=1; }
-out="$(runscan -- cargo --rw /work)"; [[ "$out" == *SCAN-PASSED* ]] && echo "PASS -- cargo --rw unchanged" || { echo "FAIL -- cargo --rw: $out"; fail=1; }
+# argument-diagnostic parity (R3): the original parser runs before any host library is sourced. The script is copied with both libs replaced by an empty stub (so a host that lacks
+# hand-sandbox.sh behaves like one that has it) and every invalid invocation must give exit 2 and the ORIGINAL first diagnostic line (table recorded from the pre-change script,
+# 142b466, run the same way: stdout, stderr and rc were byte-identical old vs new for each row).
+sd="$(mktemp -d "${TMPDIR:-/tmp}/r7slot-diag.XXXXXX")"; trap 'rm -rf "$sd"' EXIT
+printf ':\n' > "$sd/stub.sh"
+sed -e "s#^LIB=/home/jsy/.local/lib/hand-sandbox.sh;#LIB=$sd/stub.sh;#" -e "s#^PLACE=\$(dirname .*#PLACE=$sd/stub.sh#" -e "s#^LOGD=.*#LOGD=$sd/log; mkdir -p \"\$LOGD\"; LOG=\$LOGD/slot.log#" "$s" > "$sd/slot.sh"
+grep -q "$sd/stub.sh" "$sd/slot.sh" || { echo "FAIL diag harness: lib stub not applied"; fail=1; }
+diag() {  # diag <expected first stderr line> args...
+  local want=$1 got rc; shift
+  got="$(bash "$sd/slot.sh" "$@" 2>&1 >/dev/null </dev/null | head -n1)"; rc=${PIPESTATUS[0]}
+  [ "$got" = "$want" ] && echo "PASS diag: $* -> 2 '$want'" || { echo "FAIL diag: $* -> got '$got' want '$want'"; fail=1; }
+  bash "$sd/slot.sh" "$@" >/dev/null 2>&1 </dev/null; [ $? = 2 ] || { echo "FAIL diag rc: $* not 2"; fail=1; }
+}
+diag 'r7-cargo-slot: --rw needs a PATH' --rw /tmp --rw
+diag 'r7-cargo-slot: --rw needs a PATH' --rw
+diag 'r7-cargo-slot: --rw needs a PATH' --run-confined --rw
+diag 'r7-cargo-slot: unknown flag --bogus' --rw /tmp --bogus
+diag 'r7-cargo-slot: unknown flag --bogus' --bogus
+diag 'r7-cargo-slot: unknown flag --bogus' --rw /tmp --run-confined --bogus
+diag 'r7-cargo-slot: --rw is only valid with --run-confined' --rw /tmp -- cargo
+diag 'r7-cargo-slot: --rw is only valid with --run-confined' --cap-gb 5 --rw /tmp -- cargo test
+diag 'r7-cargo-slot: --run-confined needs -- <exe> [args...]' --run-confined
+diag 'r7-cargo-slot: --run-confined needs -- <exe> [args...]' --run-confined --rw /tmp
+diag 'r7-cargo-slot: --run-confined needs -- <exe> [args...]' --run-confined --
+# forwarded arguments are never parsed by the script's own parser: the parser block stops at `--` and is skipped for the --__inner re-entry (the inner branch itself starts sccache, so it is not executed here)
+awk '/^if \[ "\$\{1:-\}" != --__inner \]; then$/{f=1} f{print} f&&/^fi$/{exit}' "$s" | grep -q -- '--) DD=1; shift; break;;' && echo "PASS parser block is guarded by the --__inner test and stops at --" || { echo "FAIL parser block guard not found"; fail=1; }
 [ $fail = 0 ] && { echo "PASS r7-cargo-slot-confined"; exit 0; }; echo "FAIL r7-cargo-slot-confined"; exit 1
