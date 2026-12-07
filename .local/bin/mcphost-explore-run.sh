@@ -76,6 +76,29 @@ SYSTEMCTL_UNIT="${EXPLOREFIRST_VIBELOOP_UNIT:-claude-vibeloop-work.service}"
 WORK="${EXPLOREFIRST_WORK:-}"
 [ -n "$WORK" ] || WORK="$(mktemp -d "${TMPDIR:-/tmp}/mcphost-explore-work.XXXXXX")"
 
+# A1296 Notes safety: this script runs git writes (pull/add/commit/push) in
+# PRD_DIR and reads CRATE tags. Neither may resolve to the Notes vault by any
+# route (env override, symlink, relative/.. path, subdirectory, or a clone
+# sharing the vault's git dir): the vault has its own reviewed activation
+# contract. Runs before the first effect (mkdir/git); a missing vault passes.
+notes_guard() { # $1=variable name $2=target path
+  local name="$1" t v vr tr vg tg vt
+  t="$(realpath -m -- "$2" 2>/dev/null)" || t="$2"
+  tg="$(git -C "$t" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && tg="$(stat -Lc %d:%i -- "$tg" 2>/dev/null)" || tg=""
+  for v in "$HOME/Notes" "${SUMMA_VAULT:-}" "${MEMORY_SYNC_REPO:-}"; do
+    [ -n "$v" ] && [ -e "$v" ] || continue
+    vr="$(realpath -- "$v" 2>/dev/null)" || continue
+    vg="$(git -C "$vr" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && vg="$(stat -Lc %d:%i -- "$vg" 2>/dev/null)" || vg=""
+    if [ "$t" = "$vr" ] || [ "${t#"$vr"/}" != "$t" ] || { [ -n "$tg" ] && [ "$tg" = "$vg" ]; }; then
+      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) mcphost-explore-run: refusing: $name resolves to the Notes vault (A1296 Notes safety)" >> "${LOG:-/dev/stderr}" 2>/dev/null \
+        || echo "mcphost-explore-run: refusing: $name resolves to the Notes vault" >&2
+      exit 64
+    fi
+  done
+}
+notes_guard PRD_DIR "$PRD_DIR"
+notes_guard CRATE "$CRATE"
+
 mkdir -p "$(dirname "$LOG")" "$EVD" "$WEEKS_DIR" "$(dirname "$LEDGER")" "$(dirname "$DREAM_LOG")"
 
 ts() { # honors EXPLOREFIRST_NOW (tests: makes ledger/dream-log lines byte-reproducible
