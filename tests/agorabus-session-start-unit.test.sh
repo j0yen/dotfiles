@@ -5,13 +5,32 @@
 set -u
 here="$(cd "$(dirname "$0")/.." && pwd)"
 hook="$here/.claude/scripts/agorabus-session-start.sh"
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d); trap '[ -n "${binder_pid:-}" ] && kill "$binder_pid" 2>/dev/null; rm -rf "$T"' EXIT
 fail=0; pass=0
 ok()  { pass=$((pass+1)); echo "PASS: $1"; }
 bad() { fail=$((fail+1)); echo "FAIL: $1"; }
 
 mkdir -p "$T/bin" "$T/home" "$T/cache"
-mksock() { python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$1"; }
+# The fakes must not pay a python3 start inside the timed region (it is the host's load, not the hook's, that varies). One persistent
+# binder is started here, before any timed case; a fake asks it to bind a unix socket by writing the path to a FIFO (a bash write).
+mkfifo "$T/bind.fifo"
+python3 -u -c '
+import socket, sys, os
+fd = os.open(sys.argv[1], os.O_RDWR)
+f = os.fdopen(fd, "r")
+open(sys.argv[2], "w").close()
+for line in f:
+    p = line.strip()
+    if p:
+        s = socket.socket(socket.AF_UNIX)
+        try: s.bind(p)
+        except OSError: pass
+        s.close()
+' "$T/bind.fifo" "$T/binder.ready" &
+binder_pid=$!
+for _ in $(seq 1 100); do [ -e "$T/binder.ready" ] && break; sleep 0.1; done
+[ -e "$T/binder.ready" ] || { echo "FAIL: socket binder did not start"; exit 1; }
+mksock() { echo "$1" >"$T/bind.fifo"; }
 
 cat >"$T/bin/systemctl" <<'F'
 #!/usr/bin/env bash
@@ -19,8 +38,8 @@ echo "systemctl $*" >>"$FAKE_CALLS"
 case "$*" in
   *" cat "*)   [ "${FAKE_CAT_HANG:-0}" = 1 ] && exec sleep 5
                exit "${FAKE_CAT_RC:-0}" ;;
-  *" start "*) [ -n "${FAKE_START_SOCK_AFTER:-}" ] && setsid bash -c 'sleep "$1"; python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])" "$2"' _ "$FAKE_START_SOCK_AFTER" "$AGORABUS_CACHE/sock" </dev/null >/dev/null 2>&1 &
-               [ "${FAKE_START_MAKES_SOCK:-0}" = 1 ] && python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$AGORABUS_CACHE/sock"
+  *" start "*) [ -n "${FAKE_START_SOCK_AFTER:-}" ] && setsid bash -c 'sleep "$1"; echo "$2" >"$3"' _ "$FAKE_START_SOCK_AFTER" "$AGORABUS_CACHE/sock" "$FAKE_BIND" </dev/null >/dev/null 2>&1 &
+               [ "${FAKE_START_MAKES_SOCK:-0}" = 1 ] && echo "$AGORABUS_CACHE/sock" >"$FAKE_BIND"
                [ "${FAKE_START_HANG:-0}" = 1 ] && exec sleep 5
                exit "${FAKE_START_RC:-0}" ;;
 esac
@@ -34,7 +53,7 @@ F
 cat >"$T/bin/agorabus" <<'F'
 #!/usr/bin/env bash
 case "$1" in
-  daemon) echo "nohup-daemon" >>"$FAKE_CALLS"; python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$AGORABUS_CACHE/sock" ;;
+  daemon) echo "nohup-daemon" >>"$FAKE_CALLS"; echo "$AGORABUS_CACHE/sock" >"$FAKE_BIND" ;;
   peers)  if [ "${FAKE_PEERS_NOMATCH:-0}" = 1 ]; then echo '[{"session_id":"other"}]'
           else printf '[{"session_id":"%s"}]\n' "$FAKE_SID"; fi ;;
 esac
@@ -47,7 +66,7 @@ run() { # env assignments as args; sets rc and wall ms (date +%s%N)
     [ "${LIVE_SOCK:-0}" = 1 ] && mksock "$T/cache/sock"
     local t0; t0=$(date +%s%N)
     env HOME="$T/home" PATH="$T/bin:$PATH" AGORABUS_BIN="$T/bin/agorabus" AGORABUS_CACHE="$T/cache" \
-        FAKE_CALLS="$T/calls" FAKE_SID="$FAKE_SID" CLAUDE_PROJECT_DIR="$T/proj" "$@" \
+        FAKE_CALLS="$T/calls" FAKE_BIND="$T/bind.fifo" FAKE_SID="$FAKE_SID" CLAUDE_PROJECT_DIR="$T/proj" "$@" \
         bash "$hook" >/dev/null 2>&1
     rc=$?; ms=$(( ($(date +%s%N) - t0) / 1000000 ))
 }

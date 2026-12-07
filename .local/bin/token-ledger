@@ -411,9 +411,15 @@ gather_raw() {
     # print every finished output that is next in find order
     while [ "$next" -lt "$i" ] && [[ "$run" != *" ${pids[next]} "* ]]; do
       wait "${pids[next]}" 2>/dev/null
-      if ! cat -- "$GATHER_TMP/$next" && [ "$EMIT" = 1 ]; then
-        EMIT_NOTE="stdout closed (write failed); stopped before every record was written"
-        return "$EMIT_RC_ORPHANED"
+      # Emit mode: the one stderr line is EMIT_NOTE below. With SIGPIPE inherited as ignored cat survives EPIPE and would add its own
+      # "Broken pipe" line, so cat's stderr is dropped here only; non-emit cat errors stay visible.
+      if [ "$EMIT" = 1 ]; then
+        if ! cat -- "$GATHER_TMP/$next" 2>/dev/null; then
+          EMIT_NOTE="stdout closed (write failed); stopped before every record was written"
+          return "$EMIT_RC_ORPHANED"
+        fi
+      else
+        cat -- "$GATHER_TMP/$next" || true
       fi
       rm -f -- "$GATHER_TMP/$next"
       next=$((next + 1))
