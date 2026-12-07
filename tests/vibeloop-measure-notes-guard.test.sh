@@ -31,8 +31,9 @@
 #  - DESIGN DECISION: any destination-bearing config value (remote.*.url/pushurl/push, url.*.insteadOf/pushInsteadOf, branch.*.remote/pushRemote/merge,
 #    remote.pushDefault, push.default, submodule.*.url) containing a newline or CR is refused (fail closed): no value can be split into destinations.
 #  - ANY configured remote.<r>.push refspec counts as able to write (its source may be created by the script's own commit; fail closed).
-#  - the complete check is re-run right after the script's own pull/fetch (RECHECK block). Not re-checkable: the tag checkout + cargo build inside
-#    build_tag_worktree (one library call; accepted limit, site: vibeloop-target-root.sh worktree add + cargo build).
+#  - the complete check is re-run right after the script's own pull/fetch (RECHECK block), and again after the tag checkout
+#    (worktree add) and before the target removal / cargo build: the script shadows build_tag_worktree with the same steps plus that check.
+#  - remote.<r>.mirror=true makes a plain push write every ref even with push.default=nothing (git 2.53): counted as able to write.
 #  - url rewriting: verified on git 2.53 (real pushes in a scratch repo): pushInsteadOf on the original URL is final, else insteadOf on the
 #    original URL; a result is never rewritten again, so the guard models exactly one rewrite and a stage:-style chain cannot reach a vault.
 #  - trace2 targets: git reads them at startup from system+global config only (unconditional includes followed, includeIf
