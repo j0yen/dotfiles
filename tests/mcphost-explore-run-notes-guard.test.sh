@@ -17,6 +17,14 @@
 # naming the vault by url, pushurl, file:// (percent-encoded, spaces), relative
 # path, branch.*.pushRemote, branch.*.remote path, insteadOf and pushInsteadOf;
 # and no false refusal when a read-only remote that is not pulled/pushed names it.
+# CLASSES (r5): symlink closure (a directory symlink that leads outside the
+# root is followed; unreadable dirs / a failing find fail closed with 78);
+# local push/pull destination repos get the same metadata scan; submodule
+# gitdirs are checked; relative build roots are resolved from the worktree the
+# build runs in; trace2 targets come from the effective repo config and a
+# non-empty GIT_TRACE2* env overrides them; only the selected remote's fetch
+# URL (first) / push URLs matter; unrelated symlinks to Notes that the script
+# never writes through do not cause a refusal.
 # CLASSES (r4): (1) any symlink at ANY depth below a write root (git dir/common
 # dir incl. nested reflog dirs, evidence/work/log/ledger dirs, release-build
 # dirs) resolving into the vault; (2) probes see the SAME git config as the real
@@ -70,6 +78,8 @@ assert_eq "$(grep -c notes_guard_all "$mut/.local/bin/mcphost-explore-run.sh")" 
 
 # fresh: build an isolated case (sets cdir home vault prd crate up gl + env)
 fresh() {
+  cd "$work"; chmod -R u+rwx "$cases" 2>/dev/null
+  export EXPLOREFIRST_EXTRA_PATH="$bin" EXPLOREFIRST_SYN="$syn_dir"; unset GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF
   unset GIT_WORK_TREE GIT_DIR GIT_TRACE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@test.local GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@test.local
   cdir="$cases/$1"; rm -rf "$cdir"; mkdir -p "$cdir/home/repos"
@@ -102,7 +112,7 @@ runbad() {
   fresh "g-$label"; "$setup"; [ "$mode" = nobin ] && unset EXPLOREFIRST_MCPHOST_BIN
   before="$(snap)"
   "$RUNNER" >"$cdir/out" 2>"$cdir/err" </dev/null; rc=$?
-  after="$(snap)"
+  after="$(snap)"; chmod -R u+rwx "$cdir" 2>/dev/null
   assert_eq "$rc" "$want" "guarded: $label exit"
   assert_eq "$([ "$before" = "$after" ] && echo same)" "same" "guarded: $label vault snapshot unchanged"
   assert_eq "$(write_calls_into_vault | wc -l)" "0" "guarded: $label no git write call resolved into the vault"
@@ -113,16 +123,16 @@ runbad() {
   fresh "m-$label"; "$setup"; [ "$mode" = nobin ] && unset EXPLOREFIRST_MCPHOST_BIN
   before="$(snap)"
   "$mut/.local/bin/mcphost-explore-run.sh" >"$cdir/out" 2>"$cdir/err" </dev/null
-  after="$(snap)"
+  after="$(snap)"; chmod -R u+rwx "$cdir" 2>/dev/null
   ev="$(diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | grep '^[<>]'; write_calls_into_vault)"
   assert_eq "$([ -n "$ev" ] && printf '%s\n' "$ev" | grep -qE -- "$pat" && echo hit)" "hit" "mutant: $label wrote its own vault where expected ($pat)"
 }
 # runguard LABEL SETUP: refusal-only (a read direction names the vault; nothing in the vault is written even without the guard)
 runguard() {
-  local label="$1" setup="$2" before after rc
+  local label="$1" setup="$2" want="${3:-64}" before after rc
   fresh "r-$label"; "$setup"; before="$(snap)"
   "$RUNNER" >"$cdir/out" 2>"$cdir/err" </dev/null; rc=$?; after="$(snap)"
-  assert_eq "$rc" "64" "guarded: $label exit"
+  assert_eq "$rc" "$want" "guarded: $label exit"
   assert_eq "$([ "$before" = "$after" ] && echo same)" "same" "guarded: $label vault snapshot unchanged"
 }
 # runok LABEL SETUP [nobin] [check-file]: reachable success for a fixed route (non-vault target gets past the guard and lands its first guarded effect)
@@ -132,6 +142,7 @@ runok() {
   h0="$(G -C "$prd" rev-parse HEAD)"; v0="$(snap)"
   "$RUNNER" >"$cdir/out" 2>"$cdir/err" </dev/null; rc=$?
   assert_eq "$rc" "0" "success: $label exit 0"
+  [ "$(G -C "$prd" rev-parse HEAD)" != "$h0" ] || { echo "# diag $label: $(tail -c 300 "$cdir/err")"; tail -n 3 "$cdir/journal.log" | cut -c1-200 | sed 's/^/# journal: /'; }
   assert_eq "$([ "$(G -C "$prd" rev-parse HEAD)" != "$h0" ] && echo yes)" "yes" "success: $label first guarded effect ran (pack commit landed)"
   assert_eq "$([ "$v0" = "$(snap)" ] && echo same)" "same" "success: $label vault untouched"
 }
@@ -202,6 +213,29 @@ o_publish()  { pushsetup; G init -q --bare "$cdir/pub.git"; G -C "$prd" remote a
 o_nopush_vault_pushurl() { G -C "$prd" remote set-url --push origin "$vault"; }
 o_raw_pushremote() { pushsetup; G init -q --bare "$cdir/extbare2"; G -C "$prd" config branch.side.pushRemote "$cdir/extbare2"; unset EXPLOREFIRST_NO_PUSH; }
 o_sibling()  { G clone -q "$up" "$home/Notes-archive" 2>/dev/null; prd="$home/Notes-archive"; ( cd "$prd" && mkdir -p notes vibeloop && : > notes/dream-log.md ); export EXPLOREFIRST_PRD_DIR="$prd"; }
+sub_setup() { local subsrc="$cdir/subsrc"; G init -q "$subsrc"; ( cd "$subsrc" && G commit -q --allow-empty -m s )
+  ( cd "$prd" && G -c protocol.file.allow=always submodule add -q "$subsrc" sm >/dev/null 2>&1; G commit -q -m addsm; G push -q -u origin HEAD 2>/dev/null )
+  G -C "$prd" config fetch.recurseSubmodules true; }
+s_submodule_vault() { sub_setup; G -C "$vault" remote add origin "$cdir/subsrc"; printf 'gitdir: %s\n' "$vault/.git" > "$prd/sm/.git"; }
+o_submodule()  { sub_setup; }
+s_reflog_chain() { G -C "$prd" checkout -q -b topic/sub/side; mkdir -p "$vault/rl2" "$cdir/extl1"; rm -rf "$prd/.git/logs/refs/heads/topic"; ln -s "$cdir/extl1" "$prd/.git/logs/refs/heads/topic"; ln -s "$vault/rl2" "$cdir/extl1/sub"; }
+o_reflog_chain() { G -C "$prd" checkout -q -b topic/sub/side; mkdir -p "$cdir/exl2" "$cdir/extl1"; rm -rf "$prd/.git/logs/refs/heads/topic"; ln -s "$cdir/extl1" "$prd/.git/logs/refs/heads/topic"; ln -s "$cdir/exl2" "$cdir/extl1/sub"; }
+s_gitroot_link() { mv "$prd/.git" "$cdir/extgit"; ln -s "$cdir/extgit" "$prd/.git"; mkdir -p "$vault/lg"; cp -a "$cdir/extgit/logs/." "$vault/lg/"; rm -rf "$cdir/extgit/logs"; ln -s "$vault/lg" "$cdir/extgit/logs"; }
+o_gitroot_ext() { mv "$prd/.git" "$cdir/extgit"; ln -s "$cdir/extgit" "$prd/.git"; mkdir -p "$cdir/extlg"; cp -a "$cdir/extgit/logs/." "$cdir/extlg/"; rm -rf "$cdir/extgit/logs"; ln -s "$cdir/extlg" "$cdir/extgit/logs"; }
+s_unreadable_reflog() { G -C "$prd" checkout -q -b topic/sub/side; mkdir -p "$vault/rl3"; rm -rf "$prd/.git/logs/refs/heads/topic/sub"; ln -s "$vault/rl3" "$prd/.git/logs/refs/heads/topic/sub"; chmod 311 "$prd/.git/logs/refs/heads/topic"; }
+s_find_fails() { mkdir -p "$cdir/failbin"; printf '#!/bin/sh\nexit 2\n' > "$cdir/failbin/find"; chmod +x "$cdir/failbin/find"; export EXPLOREFIRST_EXTRA_PATH="$cdir/failbin:$bin"; }
+o_unrelated_links() { mkdir -p "$cdir/jdir"; export EXPLOREFIRST_LOG="$cdir/jdir/j.log"; ln -s "$vault" "$cdir/jdir/ref"; ln -s "$vault" "$prd/vibeloop/ref-to-notes"; ln -s "$vault" "$prd/notes/ref-to-notes"; ln -s "$vault" "$prd/docs-link"; }
+o_two_fetch_urls() { G -C "$prd" remote set-url --add origin "$vault"; }
+s_push_multi() { pushsetup; G init -q --bare "$cdir/extbare3"; G -C "$prd" remote set-url --push origin "$cdir/extbare3"; G -C "$prd" remote set-url --add --push origin "$vault"; unset EXPLOREFIRST_NO_PUSH; }
+s_pushdest_refs() { G init -q --bare "$cdir/dest.git"; mkdir -p "$vault/rh"; rm -rf "$cdir/dest.git/refs/heads"; ln -s "$vault/rh" "$cdir/dest.git/refs/heads"; pushsetup; G -C "$prd" remote set-url origin "$cdir/dest.git"; unset EXPLOREFIRST_NO_PUSH; }
+o_pushdest_ext() { G init -q --bare "$cdir/dest.git"; mkdir -p "$cdir/exrh"; rm -rf "$cdir/dest.git/refs/heads"; ln -s "$cdir/exrh" "$cdir/dest.git/refs/heads"; pushsetup; G -C "$prd" remote set-url origin "$cdir/dest.git"; unset EXPLOREFIRST_NO_PUSH; }
+s_rel_build() { mkdir -p "$cdir/a/b"; cd "$cdir/a/b"; export BUILD_TARGET_ROOT="../../../Notes"; }
+s_rel_work() { cd "$cdir"; export EXPLOREFIRST_SYN="$vault" EXPLOREFIRST_WORK="relwork"; }
+o_trace2_envzero() { G config --file "$home/.gitconfig" trace2.eventTarget "$vault/ev.json"; export GIT_TRACE2_EVENT=0; }
+o_trace2_envext()  { G config --file "$home/.gitconfig" trace2.eventTarget "$vault/ev.json"; export GIT_TRACE2_EVENT="$cdir/t2.json"; }
+s_trace2_emptyenv() { G config --file "$home/.gitconfig" trace2.eventTarget "$vault/ev.json"; export GIT_TRACE2_EVENT=; }
+s_trace2_plaininclude() { printf '[trace2]\n\teventTarget = %s\n' "$vault/ev.json" > "$home/inc.cfg"; printf '[include]\n\tpath = %s\n' "$home/inc.cfg" > "$home/.gitconfig"; }
+s_trace2_include() { printf '[trace2]\n\teventTarget = %s\n' "$vault/ev.json" > "$home/inc.cfg"; printf '[includeIf "gitdir:%s/"]\n\tpath = %s\n' "$prd" "$home/inc.cfg" > "$home/.gitconfig"; }
 
 runbad prd-env          s_prd_env 64 "" 'evidence/mcp-host'
 runbad prd-alias        s_prd_alias 64 "" 'evidence/mcp-host'
@@ -250,6 +284,18 @@ runbad push-authority   s_push_authority 64 "" 'refs/heads/side'
 runbad push-localhost   s_push_localhost 64 "" 'refs/heads/side'
 runguard sole-remote-vault-fetch s_sole_vault
 runguard origin-fetch-vault s_publish_fetch_vault_pull
+runbad reflog-chain     s_reflog_chain 64 "" 'rl2/side'
+runbad gitroot-link     s_gitroot_link 64 "" 'lg/'
+runbad unreadable-reflog s_unreadable_reflog 78 "" 'rl3/side'
+runguard find-unavailable s_find_fails 78
+runbad push-multi-url   s_push_multi 64 "" 'refs/heads/side'
+runbad pushdest-refs-link s_pushdest_refs 64 "" 'rh/side'
+runbad relative-build-root s_rel_build 64 nobin 'vibeloop-build-1.2.3'
+runguard relative-work-from-syn s_rel_work
+runbad trace2-empty-env s_trace2_emptyenv 64 "" 'ev.json'
+runbad trace2-include s_trace2_plaininclude 64 "" 'ev.json'
+runguard trace2-includeif-effective-config s_trace2_include   # trace2 starts before gitdir conditions resolve, so the mutant cannot show a write; the guard stays conservative
+runbad submodule-gitdir-vault s_submodule_vault 64 "" 'FETCH_HEAD|refs/remotes/origin'
 # oracle self-check: a path-prefix sibling of the vault is not the vault
 fresh oracle; printf '%s|%s\n' "$vault-archive/x" "-C x push origin" "$vault/x" "-C x tag -l" "$vault/x" "-C x rev-parse HEAD" > "$gl"
 assert_eq "$(write_calls_into_vault | wc -l)" "0" "oracle: sibling prefix and read-only listings are not vault writes"
@@ -279,6 +325,24 @@ runok nopush-unused-vault-pushurl o_nopush_vault_pushurl
 runok raw-pushremote-no-rewrite o_raw_pushremote
 assert_eq "$(G -C "$cdir/extbare2" rev-parse side 2>/dev/null)" "$(G -C "$prd" rev-parse HEAD)" "success: raw pushRemote path received the push"
 runok vault-archive-sibling o_sibling
+runok reflog-chain-external o_reflog_chain
+runok gitroot-symlink-external o_gitroot_ext
+runok unrelated-notes-links-not-written-through o_unrelated_links
+runok two-fetch-urls-second-is-vault o_two_fetch_urls
+runok pushdest-refs-external o_pushdest_ext
+assert_eq "$([ -e "$cdir/exrh/side" ] && echo pushed)" "pushed" "success: pushdest-refs-external push landed in the external refs dir"
+runok trace2-env-zero-overrides-vault-config o_trace2_envzero
+runok trace2-env-external-overrides-vault-config o_trace2_envext
+assert_eq "$([ -s "$cdir/t2.json" ] && echo traced)" "traced" "success: external GIT_TRACE2_EVENT target received the trace"
+assert_eq "$([ -e "$vault/ev.json" ] && echo vault-trace)" "" "success: no trace2 file in the vault"
+runok submodule-legit o_submodule
+# relative build root that resolves outside the vault from both directories: guard passes and the build step is reached
+fresh rel-build-ok; s_rel_build; export BUILD_TARGET_ROOT="../../../xt"; unset EXPLOREFIRST_MCPHOST_BIN; v0="$(snap)"
+"$RUNNER" >"$cdir/out" 2>"$cdir/err" </dev/null; rc=$?
+assert_eq "$([ "$rc" != 64 ] && [ "$rc" != 78 ] && echo passed-guard)" "passed-guard" "success: relative build root outside the vault passes the guard"
+assert_eq "$([ -x "$home/xt/vibeloop-build-1.2.3/release/mcphost" ] && echo built)" "built" "success: relative build root reached the cargo step (worktree-relative)"
+assert_eq "$([ "$v0" = "$(snap)" ] && echo same)" "same" "success: relative build root left the vault untouched"
+cd "$work"
 runok ro-remote-names-vault s_ro_remote
 assert_eq "$(G -C "$up" rev-parse side 2>/dev/null)" "$(G -C "$prd" rev-parse HEAD)" "success: ro-remote case still pushed to its real remote"
 
@@ -300,4 +364,5 @@ assert_eq "$(G -C "$up" rev-parse HEAD 2>/dev/null)" "$(G -C "$prd" rev-parse HE
 assert_contains "$(cat "$gl")" "commit -q -m mcphost-explore: pack" "success: stub log shows the guarded commit"
 assert_eq "$([ "$v0" = "$(snap)" ] && echo same)" "same" "success: vault untouched"
 
+chmod -R u+rwx "$cases" 2>/dev/null
 [ "$fail" = 0 ] && echo "ALL OK" || { echo "FAILED"; exit 1; }
