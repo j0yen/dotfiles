@@ -30,7 +30,9 @@
 #    trace2 targets are files only when ABSOLUTE (a relative value is ignored by git). trace2 config precedence is by key existence per scope.
 #  - DESIGN DECISION: any destination-bearing config value (remote.*.url/pushurl/push, url.*.insteadOf/pushInsteadOf, branch.*.remote/pushRemote/merge,
 #    remote.pushDefault, push.default, submodule.*.url) containing a newline or CR is refused (fail closed): no value can be split into destinations.
-#  - an explicit remote.<r>.push refspec counts as able to write when its source resolves (or is empty/a glob); otherwise git fails before writing.
+#  - ANY configured remote.<r>.push refspec counts as able to write (its source may be created by the script's own commit; fail closed).
+#  - the complete check is re-run right after the script's own pull/fetch (RECHECK block). Not re-checkable: the tag checkout + cargo build inside
+#    build_tag_worktree (one library call; accepted limit, site: vibeloop-target-root.sh worktree add + cargo build).
 #  - url rewriting: verified on git 2.53 (real pushes in a scratch repo): pushInsteadOf on the original URL is final, else insteadOf on the
 #    original URL; a result is never rewritten again, so the guard models exactly one rewrite and a stage:-style chain cannot reach a vault.
 #  - trace2 targets: git reads them at startup from system+global config only (unconditional includes followed, includeIf
@@ -71,7 +73,7 @@ fp() { if [ -f "$1" ]; then sha256sum < "$1"; elif [ -e "$1" ]; then echo dir; e
 setup_home() { # $1=case name; sets H, CALLS, VAULT, CASE, ENVARGS=(), XP/XV/XR=()
   CASE="$1"; rm -rf -- "${T:?}/${1:?}"; H="$T/$1/home"; mkdir -p "$H/.local/bin" "$H/brain/journal" "$H/.config/vibeloop" "$H/repos/mcphost-deploy" "$H/work"
   mkrepo "$H/Notes"; mkrepo "$H/Documents/PRDs"; mkrepo "$H/wintermute/mcphost"; mkrepo "$H/repos/synthorg"
-  VAULT="$H/Notes"; ENVARGS=(); XP=(); XV=(); XR=(); XD=(); XM=(); XC=(); GO=0; CALLS="$T/$1/git-calls"; MK="$T/$1/mkdirs"; : > "$CALLS"; : > "$MK"
+  VAULT="$H/Notes"; ENVARGS=(); XP=(); XV=(); XR=(); XD=(); XM=(); XC=(); GO=0; PULLOK=0; CALLS="$T/$1/git-calls"; MK="$T/$1/mkdirs"; : > "$CALLS"; : > "$MK"
   cat > "$H/.local/bin/git" <<STUB
 #!/usr/bin/env bash
 a=("\$@"); d=.; v=
@@ -105,7 +107,7 @@ anywrites() { grep -cE '^(pull|fetch|add|commit|push)\|' "$CALLS"; }
 
 REAL="$here/.local/bin/vibeloop-measure.sh"
 M="$T/mutant"; mkdir -p "$M/bin" "$M/lib"; cp "$REAL" "$M/bin/"; cp "$here"/.local/lib/*.sh "$M/lib/"
-sed -i '/^# >>> A1296 NOTES GUARD/,/^# <<< A1296 NOTES GUARD/{/^mkdir -p "\$WORK_EVD"$/!d}' "$M/bin/vibeloop-measure.sh"
+sed -i '/^# >>> A1296 NOTES GUARD/,/^# <<< A1296 NOTES GUARD/{/^mkdir -p "\$WORK_EVD"$/!d}; /^# >>> A1296 NOTES RECHECK/,/^# <<< A1296 NOTES RECHECK/d' "$M/bin/vibeloop-measure.sh"
 MUT="$M/bin/vibeloop-measure.sh"
 ok "grep -q 'A1296 NOTES GUARD' '$REAL' && ! grep -q 'NOTES GUARD\|_nv_' '$MUT' && grep -q '^mkdir -p \"\$WORK_EVD\"' '$MUT' && bash -n '$MUT'" "mutant built: guard stripped, WORK_EVD mkdir kept, parses"
 # the oracle itself: read-only listings and unrelated writes never count; vault writes do
@@ -238,6 +240,11 @@ c_nlpushurl(){ GO=1; pushcfg; git -C "$H/Documents/PRDs" remote add origin "http
 c_nlpremote(){ GO=1; pushcfg; git -C "$H/Documents/PRDs" config branch.review.pushRemote "$H/safe.git"$'\n'"$H/Notes"; }
 c_nlinstead(){ GO=1; pushcfg; git -C "$H/Documents/PRDs" remote add origin "https://example.invalid/x.git"; git -C "$H/Documents/PRDs" config branch.review.remote origin; git -C "$H/Documents/PRDs" config "url.$H/safe.git.pushInsteadOf" "https://example.invalid/x.git"$'\n'"https://example.invalid/y.git"; }
 
+c_pdbadref() { GO=1; pdbase; git -C "$H/Documents/PRDs" config push.default current; git -C "$H/Documents/PRDs" config remote.origin.push refs/heads/nonexistent:refs/heads/zz; }   # refused conservatively: the source may be created by the script's own commit
+c_pdnewsrc() { local P="$H/Documents/PRDs"; rm -rf -- "${P:?}"; mkdir -p "$P/vibeloop"; git -C "$P" init -q -b review; git -C "$P" config user.name t; git -C "$P" config user.email t@t; git -C "$P" remote add origin "$H/Notes"; git -C "$P" config remote.origin.push refs/heads/review:refs/heads/review; XR=(refs/heads/review); }   # no commit yet: the ledger commit creates the refspec source
+c_pullsym()  { PULLOK=1; local P="$H/Documents/PRDs" W; mk_origin; W="$T/$CASE/w"; ln -s "$H/Notes/ledger-target" "$W/vibeloop/measure-ledger.md"; git -C "$W" add vibeloop/measure-ledger.md; git -C "$W" "${GI[@]}" commit -q -m link; git -C "$W" push -q origin main; XP=("$H/Notes/ledger-target"); }   # the script's own pull introduces the symlink
+c_modcfg()   { GO=1; local P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub; : > "$H/Notes/modcfg"; mv "$P/.git/modules/sub/config" "$H/Notes/modcfg"; ln -s "$H/Notes/modcfg" "$P/.git/modules/sub/config"; }
+
 # build-target root: the build branch needs a full doctor/redeploy fixture, so the mutant side drives the
 # SAME library helper the script calls (build_tag_worktree) with the override pointing at the vault
 c_btr()      { ENVARGS=(BUILD_TARGET_ROOT="$H/Notes"); XP=("$H/Notes/vibeloop-build-9999.0.0-t"); git -C "$H/wintermute/mcphost" tag v0.1.0; }
@@ -251,7 +258,8 @@ badcase() {
   ok "[ $rc -eq 78 ]" "$n: guarded run refuses with exit 78 (rc=$rc)"
   ok "grep -q 'REFUSED' '$T/err' && ! grep -q REFUSED '$T/out'" "$n: refusal message on stderr only"
   ok "[ \"\$before\" = \"\$after\" ]" "$n: vault entries/contents/git metadata/refs/reflog unchanged"
-  ok "[ \$(vault_hits '$CALLS' '$VAULT') -eq 0 ] && [ \$(anywrites) -eq 0 ]" "$n: no git write call at all before the refusal"
+  if [ "$PULLOK" = 1 ]; then ok "[ \$(vault_hits '$CALLS' '$VAULT') -eq 0 ] && [ \$(grep -cE '^(add|commit|push)\\|' '$CALLS') -eq 0 ]" "$n: refused right after the script's own pull, before any add/commit/push or ledger write"
+  else ok "[ \$(vault_hits '$CALLS' '$VAULT') -eq 0 ] && [ \$(anywrites) -eq 0 ]" "$n: no git write call at all before the refusal"; fi
   ok "[ -z \"\$(find '$H/brain/' -name '*.log' 2>/dev/null)\" ] || [ '$n' = logsym ]" "$n: no log line written before the decision"
   setup_home "$n-mut"; "c_$n"
   for p in "${XP[@]}" "${XD[@]}"; do pre+=("$(fp "$p")"); done; for p in "${XC[@]}"; do cnt+=("$(find "$p" -type f 2>/dev/null | wc -l)"); done; before="$(snap "$VAULT")"
@@ -268,7 +276,7 @@ badcase() {
 }
 for c in env symlink dotdot inside insidenew limprd limcrate summa memsync physical reposnotes f01stale f02workevd f03wtcrate f03wtprd f04corewt \
          f05evsym f05vlsym logsym symruns probelast workmeasure gitmeta gitmodules gitsym btr \
-         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
+         logsclose pushobj relwev subgit nestedsub btrrel objdir gwt gdir gidx gcommon subwt subpush logscfg logsdesc logsinfo logshooks relsyn cfglink pushshort pushshortf pushtilde pushsymp subpushname subpushraw pdsimple pdauto pdnoref pdtri pdups pdbadref pdnewsrc pullsym modcfg nlurl nlpushurl nlpremote nlinstead btrdesc objsym pushsole pushrawpi pushrawio pushauth gitcfgenv trace2cfg trace2inc pushpath pushfile pushlocalhost pushenc pushspace pushrel pushwt pushsub pushbranchremote pushinstead pushpinstead pushdefault; do badcase "$c"; done
 
 # EVD/LATEST symlinked into the vault: the LATEST write sits behind a fully successful measure run, which this
 # stub fixture cannot produce, so only the guard side is exercised (listed in the PR as not mutant-reachable)
@@ -435,11 +443,21 @@ pdsucc "simple without upstream" ":"
 pdsucc "simple, upstream branch name differs" "git -C $P config branch.review.remote origin" "git -C $P config branch.review.merge refs/heads/other"
 pdsucc "upstream without an upstream" "git -C $P config push.default upstream"
 pdsucc "detached HEAD" "git -C $P checkout -q --detach"
-pdsucc "explicit refspec whose source does not exist" "git -C $P config push.default current" "git -C $P config remote.origin.push refs/heads/nonexistent:refs/heads/zz"
 pdsucc "push.default=nothing with a recursive-submodule policy" "git -C $P config push.default nothing" "git -C $P config push.recurseSubmodules on-demand"
 # alias cannot shadow a builtin
 for run_as in REAL MUT; do setup_home "alias-$run_as"; git -C "$H/Documents/PRDs" config alias.push "!touch $H/Notes/aliasmark"; git -C "$H/Documents/PRDs" config alias.pull "!touch $H/Notes/aliasmark"; b="$(snap "$H/Notes")"; if [ $run_as = REAL ]; then run "$REAL"; else run "$MUT"; fi
   ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ ! -e '$H/Notes/aliasmark' ]" "alias.push / alias.pull ($run_as): git never lets an alias shadow a builtin, so nothing runs and the guard does not refuse"; done
+
+# --- round 13 ---
+setup_home okpullsafe; mk_origin; W="$T/okpullsafe/w"; ln -s "$H/safeledger" "$W/vibeloop/measure-ledger.md"; git -C "$W" add vibeloop/measure-ledger.md; git -C "$W" "${GI[@]}" commit -q -m link; git -C "$W" push -q origin main; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$H/safeledger' && [ -f '$H/Documents/PRDs/newfile.txt' ]" "pull introduces a ledger symlink to a SAFE file: re-check passes, the run continues and writes through it"
+setup_home okpullplain; mk_origin; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && [ -f '$H/Documents/PRDs/newfile.txt' ] && grep -q 'version=1.2.3' '$H/Documents/PRDs/vibeloop/measure-ledger.md'" "pull of ordinary content: the re-check passes and the ledger commit is made"
+setup_home oksubexcl; P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub; echo '*.tmp' > "$H/Notes/shared-ignore"
+mkdir -p "$P/.git/modules/sub/info"; rm -f "$P/.git/modules/sub/info/exclude"; ln -s "$H/Notes/shared-ignore" "$P/.git/modules/sub/info/exclude"; b="$(snap "$H/Notes")"; run "$REAL"
+ok "! grep -q REFUSED '$T/err' && [ \"\$b\" = \"\$(snap '$H/Notes')\" ] && grep -q 'version=1.2.3' '$P/vibeloop/measure-ledger.md'" "a SUBMODULE git dir's info/exclude symlinked to a read-only vault file: exemption judged relative to that module git dir, not refused"
+setup_home bad_modlog; P="$H/Documents/PRDs"; mkrepo "$H/subrepo"; git -C "$P" -c protocol.file.allow=always submodule add -q "$H/subrepo" sub 2>/dev/null; git -C "$P" commit -q -m sub; : > "$H/Notes/modlog"; mkdir -p "$P/.git/modules/sub/logs"; ln -sfn "$H/Notes/modlog" "$P/.git/modules/sub/logs/HEAD"; run "$REAL"
+ok "[ $? -eq 78 ] && grep -q REFUSED '$T/err'" "a SUBMODULE git dir's logs/HEAD symlinked into the vault: still refused"
 
 echo "$pass/$total"
 [ "$pass" -eq "$total" ]

@@ -217,11 +217,23 @@ _nv_hit() { local r; for r in "${_nv_roots[@]}"; do _nv_in "$1" "$r" && return 0
 _nv_hitid() { local i; [ -n "$1" ] || return 1; for i in "${_nv_ids[@]}"; do [ "$(_nv_id "$1")" = "$i" ] && return 0; done; return 1; }
 _nv_nice=(); command -v ionice >/dev/null 2>&1 && _nv_nice+=(ionice -c3); command -v nice >/dev/null 2>&1 && _nv_nice+=(nice -n19)
 _nv_seen=(); _nv_walked=(); _nv_subseen=(); _nv_pr=0
-_nv_exempt() { # $1=symlink path $2=git-dir root (resolved): a read-only file reference git never writes, matched ONLY on the path
-  # relative to that root, anchored: description, info/exclude, info/attributes, hooks/<one name> (git never writes these in the verbs this
-  # script runs). NOT config/config.worktree (push.autoSetupRemote, remote/branch setup and gc write them, through a symlink, to its
-  # target: observed on git 2.53), nor anything under logs/ refs/ objects/ modules/ worktrees/, nor index, HEAD, packed-refs, FETCH_HEAD.
-  case "${1#"$2"/}" in description|info/exclude|info/attributes|hooks/?*) case "${1#"$2"/}" in hooks/*/*) return 1;; esac; return 0;; esac; return 1
+_nv_exempt() { # $1=symlink path $2=git-dir root (resolved): a read-only file reference git never writes, matched ONLY on the path relative to the
+  # git directory that CONTAINS it: description, info/exclude, info/attributes, hooks/<one name> (never written by the verbs this script runs).
+  # A link under .git/modules/<sub>/ is judged relative to THAT module git dir (found by its HEAD+objects, nesting followed), not to the superproject.
+  # NOT config/config.worktree (git writes them through a symlink: observed on git 2.53), nor anything under logs/ refs/ objects/ modules/ worktrees/,
+  # nor index, HEAD, packed-refs, FETCH_HEAD.
+  local base="$2" rel="${1#"$2"/}" rest comp pre found
+  while [ "${rel#modules/}" != "$rel" ]; do
+    rest="${rel#modules/}"; pre=; found=
+    while [ -n "$rest" ]; do
+      comp="${rest%%/*}"; pre="${pre:+$pre/}$comp"
+      [ "$rest" = "$comp" ] && break; rest="${rest#*/}"
+      if [ -f "$base/modules/$pre/HEAD" ] && [ -d "$base/modules/$pre/objects" ]; then found="$pre"; break; fi
+    done
+    [ -n "$found" ] || return 1
+    base="$base/modules/$found"; rel="$rest"
+  done
+  case "$rel" in description|info/exclude|info/attributes|hooks/?*) case "$rel" in hooks/*/*) return 1;; esac; return 0;; esac; return 1
 }
 _nv_close() { # $1=label $2=dir [$3=meta]: symlink CLOSURE. Scan the dir for symlinks (any depth); each must not resolve into a vault, and
   # each directory symlink is itself followed (visited set on dev:inode, 400-dir bound). Any scan error/timeout/bound refuses.
@@ -310,13 +322,9 @@ _nv_nlscan() { # $1=label $2=dir $3=gx: DESIGN DECISION (fail closed): any desti
 }
 _nv_canpush() { # $1=dir $2=branch $3=remote $4=remote-is-a-configured-name: can the script's plain `git push` write ANY destination? (modelled on real git 2.53)
   local d="$1" br="$2" r="$3" pd am bru bm
-  if [ "$4" = 1 ]; then   # an explicit remote.<r>.push refspec is used whatever push.default says; it writes only if its source resolves (or it deletes / globs)
-    local v src rs=0; while IFS= read -r v; do
-      [ -n "$v" ] || continue; src="${v#+}"; src="${src%%:*}"; rs=1
-      case "$src" in ""|*\**) return 0;; esac; $_nv_gx -C "$d" rev-parse -q --verify "$src" >/dev/null 2>&1 && return 0
-    done < <($_nv_gx -C "$d" config --get-all "remote.$r.push" 2>/dev/null)
-    [ "$rs" = 1 ] && return 1
-  fi
+  # an explicit remote.<r>.push refspec is used whatever push.default says, and its source may only come into existence at the script's own
+  # commit (e.g. refs/heads/<branch> of a repository with no commit yet): fail closed, any configured refspec counts as able to write
+  [ "$4" = 1 ] && [ -n "$($_nv_gx -C "$d" config --get-all "remote.$r.push" 2>/dev/null)" ] && return 0
   [ -n "$br" ] || return 1                                                                                 # detached HEAD: "not currently on a branch"
   pd="$($_nv_gx -C "$d" config --get push.default 2>/dev/null)"; pd="${pd:-simple}"
   am="$($_nv_gx -C "$d" config --type=bool --get push.autoSetupRemote 2>/dev/null)"
@@ -376,7 +384,9 @@ _nv_pushdest() { # $1=label $2=repo dir [$3=v] [$4=forced remote name]: the dest
     [ -n "$_nv_gd" ] && _nv_gitclose "$lbl" "$k" 1 v nosub   # the push writes objects/refs/logs there: close over THAT metadata only
   done
 }
-if [ "${#_nv_roots[@]}" -gt 0 ]; then
+_nv_check_all() { # every identity/closure check below, re-runnable: it is called again right after the script's own pull/fetch (see RECHECK)
+  [ "${#_nv_roots[@]}" -gt 0 ] || return 0
+  _nv_seen=(); _nv_walked=(); _nv_subseen=(); _nv_pr=0; _nv_nopush=0
   _nv_lock="${MCPHOST_DEPLOY_LOCK_PATH:-$HOME/.cache/mcphost-deploy/redeploy.lock}"; _nv_cfg="$HOME/.config/vibeloop"
   # RELATIVE PATHS: each destination is expanded only against the base directory(ies) its actual write resolves from:
   #   cwd   script process (redirects, mkdir, git -C X, rm, mv, cat)                -> PRD_DIR CRATE MLEDGER BASELINE NOISE_FLOOR LOG CAL cfg/state/lock files
@@ -416,7 +426,8 @@ if [ "${#_nv_roots[@]}" -gt 0 ]; then
   while IFS= read -r -d '' _nv_q; do
     for _nv_e in "$_nv_q"/vibeloop-build-*; do [ -e "$_nv_e" ] || [ -L "$_nv_e" ] && _nv_close "build dir $_nv_e" "$_nv_e"; done
   done < <(_nv_exp build "$(cargo_target_root)")
-fi
+}
+_nv_check_all
 mkdir -p "$WORK_EVD"
 # <<< A1296 NOTES GUARD
 mkdir -p "$EVD" "$PROXY_EVD" "$(dirname "$CAL")"; [ -f "$CAL" ] || echo 2 > "$CAL"
@@ -458,6 +469,12 @@ git -C "$PRD_DIR" pull -q --ff-only >/dev/null 2>&1
 # --- what is built vs what is deployed ---
 git -C "$CRATE" pull -q --ff-only >/dev/null 2>&1
 git -C "$CRATE" fetch -q --tags origin >/dev/null 2>&1
+# >>> A1296 NOTES RECHECK
+# The pull/fetch above can bring in new content (a tracked symlink at a ledger/evidence path, new submodule or metadata links) AFTER the checks
+# at the top. Re-run the complete check (same function, fresh visited sets) before the first write that depends on pulled content.
+# Not re-checkable here (accepted limit): the tag checkout + cargo build inside build_tag_worktree (one library call).
+_nv_check_all
+# <<< A1296 NOTES RECHECK
 deployed=$(probe_deployed_version)
 [ -z "$deployed" ] && { log "skip: hub healthz unreachable"; bus "{\"event\":\"hub-unreachable\",\"ts\":\"$(ts)\"}"; exit 0; }
 # PRD-vibeloop-measure-deploy-last-pass req 1: target selection comes from
