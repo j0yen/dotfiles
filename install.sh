@@ -141,7 +141,7 @@ report_stale() {
 # skip_rel <rel>: 0 when the repo-relative path is dotfiles meta or local-only (never linked)
 skip_rel() {
   case "$1" in
-    .git/*|.gitignore|README.md|install.sh) return 0 ;;
+    .git/*|.github/*|.gitignore|README.md|install.sh) return 0 ;;
   esac
   if [[ -n "${retired[$1]:-}" ]]; then
     printf 'SKIP retired %s\n' "$1"
@@ -197,7 +197,7 @@ if [[ $paths_from_ok -eq 0 ]]; then
       continue
     fi
     case "$rel" in
-      .git/*|.gitignore|README.md|install.sh) continue ;;
+      .git/*|.github/*|.gitignore|README.md|install.sh) continue ;;
     esac
     if [[ -n "${retired[$rel]:-}" ]]; then
       printf 'SKIP retired %s\n' "$rel"
