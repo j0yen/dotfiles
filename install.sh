@@ -2,8 +2,8 @@
 # install.sh — symlink everything under this directory into $HOME (matching paths).
 #
 # Backs up any existing non-symlink target to <name>.bak.<timestamp> the
-# first time it runs. Idempotent on subsequent runs (already-symlinked
-# files are skipped).
+# first time it runs, except a regular ~/.claude/settings.json, which is kept
+# as is. Idempotent on subsequent runs (already-symlinked files are skipped).
 #
 # Run from this repo:
 #   ./install.sh           # link from $PWD/<file> → $HOME/<file>
@@ -72,6 +72,12 @@ link() {
     fi
     return 0
   fi
+  # A1296: a full install keeps an existing regular ~/.claude/settings.json (host-owned bytes and mode, no backup); the
+  # protected-hooks check below still runs against it. An absent path or a symlink is linked as before.
+  if [[ "$dst" == "$home/.claude/settings.json" && -f "$dst" && ! -L "$dst" ]]; then
+    printf 'preserve: %s\n' "$dst"
+    return 0
+  fi
   if [[ -e "$dst" || -L "$dst" ]]; then   # -L: a dangling symlink still occupies the path
     if [[ $DRY -eq 1 ]]; then
       printf 'would back up: %s -> %s.bak.%s\n' "$dst" "$dst" "$ts"
@@ -135,7 +141,7 @@ report_stale() {
 # skip_rel <rel>: 0 when the repo-relative path is dotfiles meta or local-only (never linked)
 skip_rel() {
   case "$1" in
-    .git/*|.gitignore|README.md|install.sh) return 0 ;;
+    .git/*|.github/*|.gitignore|README.md|install.sh) return 0 ;;
   esac
   if [[ -n "${retired[$1]:-}" ]]; then
     printf 'SKIP retired %s\n' "$1"
@@ -191,7 +197,7 @@ if [[ $paths_from_ok -eq 0 ]]; then
       continue
     fi
     case "$rel" in
-      .git/*|.gitignore|README.md|install.sh) continue ;;
+      .git/*|.github/*|.gitignore|README.md|install.sh) continue ;;
     esac
     if [[ -n "${retired[$rel]:-}" ]]; then
       printf 'SKIP retired %s\n' "$rel"
@@ -272,7 +278,7 @@ if [[ $LINK_ONLY -eq 0 && $DRY -eq 0 && -x "$lcg" ]]; then
   "$lcg" ensure || true
 fi
 
-# protected-hooks check: summa + wintermute hooks (.claude/protected-hooks.txt) must still be wired in the installed settings.json
+# protected-hooks check: the wintermute hooks in .claude/protected-hooks.txt must still be wired in the installed settings.json
 # unless Joe's approval is in ~/.claude/state/approvals.log. A failure makes install.sh exit non-zero (links are already in place).
 phc="$home/.claude/hooks/protected-hooks-check.sh"
 if [[ -x "$phc" && -r "$home/.claude/settings.json" ]]; then
